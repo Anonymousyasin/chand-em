@@ -224,13 +224,33 @@ class _Driver:
     def snapshot(self, msg):
         return (msg.id, msg.text, tuple((t, str(d)) for _, _, t, d in _buttons_of(msg)))
 
+    @staticmethod
+    def _stamp_file():
+        return Path(os.environ.get("HOME", ".")) / ".chand_em_last_send"
+
+    def send_blocked_until(self):
+        try:
+            return float(self._stamp_file().read_text().strip())
+        except (OSError, ValueError):
+            return 0.0
+
+    def mark_send(self, seconds):
+        try:
+            self._stamp_file().write_text(str(time.time() + seconds))
+        except OSError:
+            pass
+
     async def send(self, text):
         from telethon.errors import FloodWaitError
 
         for attempt in range(2):
             try:
-                return await self.client.send_message(self.bot, text)
+                result = await self.client.send_message(self.bot, text)
+                self.mark_send(60)
+                return result
             except FloodWaitError as exc:
+                # remember the deadline across runs so no later run sends into the wall
+                self.mark_send(exc.seconds + 5)
                 if exc.seconds > 300:
                     raise RuntimeError(
                         f"telegram flood wait {exc.seconds}s · try again later") from exc
@@ -249,7 +269,7 @@ class _Driver:
         return None
 
     async def reset(self, want=None):
-        """The /start menu, without spamming /start when it is already on screen."""
+        """Land on the main menu using back buttons first; /start is the last resort."""
         def has(msg):
             if msg is None or not _buttons_of(msg):
                 return False
@@ -259,9 +279,25 @@ class _Driver:
                        for _, _, text, _ in _buttons_of(msg))
 
         current = await self.latest()
+        for _ in range(3):
+            if has(current):
+                return current
+            back = None
+            for _, _, text, _ in _buttons_of(current) if current else []:
+                if text.strip().lower() in ("close", "back to services", "back", "main menu"):
+                    back = text
+                    break
+            if back is None:
+                break
+            current = await self.press(current, back)
         if has(current):
             return current
-        await self.send(self.cfg.get("start_command", "/start"))
+
+        # /start only when the menu is truly gone and telegram is not cooling us down
+        if time.time() >= self.send_blocked_until():
+            await self.send(self.cfg.get("start_command", "/start"))
+        else:
+            print(f"  send cooldown {int(self.send_blocked_until() - time.time())}s", flush=True)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 12
         while loop.time() < deadline:
@@ -307,6 +343,7 @@ class _Driver:
             await self.callback(message, data)
         else:
             await self.send(text)
+        await asyncio.sleep(0.3)
         return await self.wait_update(previous, timeout)
 
 
