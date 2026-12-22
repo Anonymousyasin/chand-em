@@ -36,6 +36,11 @@ FIRST_F = ["maya", "sofia", "elena", "aurelia", "camila", "isabela", "nadia", "l
            "priya", "chiara", "marisol", "talia", "noemi", "esme", "daniela", "renata",
            "bianca", "adriana", "greta", "ines", "leila", "yasmin", "naomi", "vivian",
            "monica", "carmen", "dalia", "freya", "hazel", "iris", "june"]
+try:
+    from nameforge import forge_identity
+except ImportError:  # standalone copy without nameforge next to it
+    forge_identity = None
+
 LAST = ["navaro", "delgado", "moretti", "hayes", "okafor", "silva", "kowalski", "reyes",
         "haddad", "vance", "mendoza", "castellanos", "lindqvist", "abara", "petrov",
         "mcclain", "ferrante", "santoro", "blackwood", "voss", "kimura", "alcazar",
@@ -124,8 +129,11 @@ def make_cookie(uid, created_at=None):
 
 def pick_identity():
     sex = random.choice(["1", "2"])
-    first = random.choice(FIRST_F if sex == "1" else FIRST_M).capitalize()
-    last = random.choice(LAST).capitalize()
+    if forge_identity is not None:
+        first, last = forge_identity()
+    else:
+        first = random.choice(FIRST_F if sex == "1" else FIRST_M).capitalize()
+        last = random.choice(LAST).capitalize()
     dob = {
         "month": random.randint(1, 12),
         "day": random.randint(1, 28),
