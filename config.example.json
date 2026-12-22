@@ -1,0 +1,9 @@
+{
+  "api_id": 0,
+  "api_hash": "",
+  "phone": "+10000000000",
+  "session": "chand_em_session",
+  "target_bot": "@Vexnum_otp_bot",
+  "start_command": "/start",
+  "delay_seconds": 2
+}
