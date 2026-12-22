@@ -78,7 +78,7 @@ class EmSource:
         """Live traffic ranking once per minute; selects the FACEBOOK country levels."""
         if self.traffic and time.time() - self.traffic_at < 60:
             return self.traffic
-        menu = await self.driver.reset()
+        menu = await self.driver.reset("Live Traffic")
         if menu is None:
             return {}
         menu = await self.driver.press(menu, "Live Traffic")
@@ -94,7 +94,7 @@ class EmSource:
 
     async def acquire(self):
         traffic = await self.refresh_traffic()
-        menu = await self.driver.reset()
+        menu = await self.driver.reset("Get Number")
         if menu is None:
             return []
         menu = await self.driver.press(menu, "Get Number")
@@ -225,7 +225,18 @@ class _Driver:
         return (msg.id, msg.text, tuple((t, str(d)) for _, _, t, d in _buttons_of(msg)))
 
     async def send(self, text):
-        return await self.client.send_message(self.bot, text)
+        from telethon.errors import FloodWaitError
+
+        for attempt in range(2):
+            try:
+                return await self.client.send_message(self.bot, text)
+            except FloodWaitError as exc:
+                if exc.seconds > 300:
+                    raise RuntimeError(
+                        f"telegram flood wait {exc.seconds}s · try again later") from exc
+                print(f"  flood wait {exc.seconds}s", flush=True)
+                await asyncio.sleep(exc.seconds + 2)
+        return None
 
     async def wait_update(self, previous, timeout=12):
         loop = asyncio.get_running_loop()
@@ -237,12 +248,28 @@ class _Driver:
             await asyncio.sleep(0.2)
         return None
 
-    async def reset(self):
-        previous_msg = await self.latest()
-        previous = self.snapshot(previous_msg) if previous_msg else None
+    async def reset(self, want=None):
+        """The /start menu, without spamming /start when it is already on screen."""
+        def has(msg):
+            if msg is None or not _buttons_of(msg):
+                return False
+            if want is None:
+                return True
+            return any(want.strip().lower() == text.strip().lower()
+                       for _, _, text, _ in _buttons_of(msg))
+
+        current = await self.latest()
+        if has(current):
+            return current
         await self.send(self.cfg.get("start_command", "/start"))
-        updated = await self.wait_update(previous) if previous else None
-        return updated or await self.latest()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 12
+        while loop.time() < deadline:
+            msg = await self.latest()
+            if has(msg):
+                return msg
+            await asyncio.sleep(0.25)
+        return await self.latest()
 
     async def callback(self, message, data):
         from telethon.errors import BotResponseTimeoutError, FloodWaitError
@@ -459,10 +486,16 @@ def menu(prefs):
         pick = ask("select")
         if pick == "1":
             count = ask_int("how many accounts", 5)
-            asyncio.run(auto_run(prefs, count))
+            try:
+                asyncio.run(auto_run(prefs, count))
+            except Exception as exc:
+                print(f"  error  {type(exc).__name__}: {str(exc)[:160]}")
             ask("enter to continue")
         elif pick == "2":
-            asyncio.run(acquire_one(prefs))
+            try:
+                asyncio.run(acquire_one(prefs))
+            except Exception as exc:
+                print(f"  error  {type(exc).__name__}: {str(exc)[:160]}")
             ask("enter to continue")
         elif pick == "3":
             view_records(prefs)
