@@ -1,0 +1,11 @@
+{
+  "mail": "mailtm",
+  "confirm_mode": "landed",
+  "engine": "auto",
+  "headless": "auto",
+  "count": 1,
+  "show": false,
+  "xlsx": true,
+  "reuse_attempts": 2,
+  "otp_timeout": 240
+}

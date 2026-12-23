@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# chand-em installer · termux / linux
-# never touches apt from inside a piped script: a package prompt would
-# swallow the rest of the script on stdin.
-set -euo pipefail
+# chand-em installer — termux / linux
+# one-liner: curl -fsSL https://raw.githubusercontent.com/Anonymousyasin/chand-em/main/install.sh | bash
+set -uo pipefail
 
 REPO="https://github.com/Anonymousyasin/chand-em"
-DIR="$HOME/.chand-em"
+DIR="${CHAND_HOME:-$HOME/.chand-em}"
+
+say() { printf '[chand-em] %s\n' "$*"; }
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 is missing. run:  pkg install python git   (termux)  /  apt install python3 git"
@@ -16,18 +17,26 @@ if ! command -v git >/dev/null 2>&1; then
   exit 1
 fi
 
-python3 -m pip install --quiet --disable-pip-version-check --upgrade telethon
+python3 -m pip install --quiet --disable-pip-version-check --upgrade telethon >/dev/null 2>&1 || true
+
+# running from a checkout: set the target to the script's own directory
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -f "$SELF_DIR/setup.sh" ]; then
+    bash "$SELF_DIR/setup.sh"
+    exit 0
+  fi
+fi
 
 if [ -d "$DIR/.git" ]; then
   git -C "$DIR" pull --ff-only --quiet
 else
   git clone --depth 1 --quiet "$REPO" "$DIR"
 fi
-[ -f "$DIR/config.json" ] || cp "$DIR/config.example.json" "$DIR/config.json"
 
-echo
-echo "installed in $DIR"
-echo "  1. edit $DIR/config.json (api_id, api_hash, phone)"
-echo "  2. cd $DIR && python3 login_step1.py"
-echo "  3. cd $DIR && python3 login_step2.py <code>"
-echo "  4. cd $DIR && python3 chand_em.py"
+# auto setup: config, uid_scan build, login steps
+if [ -f "$DIR/setup.sh" ]; then
+  bash "$DIR/setup.sh"
+else
+  say "setup.sh missing from $DIR (repo is stale; re-run install)"
+fi

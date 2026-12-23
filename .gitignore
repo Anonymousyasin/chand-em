@@ -4,3 +4,9 @@ config.json
 __pycache__/
 *.pyc
 exports/
+auth_state.json
+chand_config.json
+uid_scan
+number_runs.jsonl
+state/
+profiles/

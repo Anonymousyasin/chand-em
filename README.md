@@ -19,7 +19,21 @@ one line, termux or linux:
 curl -fsSL https://raw.githubusercontent.com/Anonymousyasin/chand-em/main/install.sh | bash
 ```
 
-then fill in `~/.chand-em/config.json` and run `python3 chand_em.py` from `~/.chand-em`.
+the installer clones to `~/.chand-em`, creates `config.json` from
+`config.example.json` (and `chand_config.json` from `chand_config.example.json`),
+builds `uid_scan` from `uid_scan.cpp` when g++ is present, and runs the telegram
+login: the code goes to your phone, enter it at the prompt (or set `CHAND_CODE`).
+
+if something is missing it prints the fix command (termux: `pkg install ...`).
+
+## auto setup
+
+`./setup.sh` in a checkout, or after a clone — config, `uid_scan` build and the
+login, nothing else:
+
+```bash
+cd ~/.chand-em && bash setup.sh
+```
 
 ## manual setup
 
@@ -65,7 +79,7 @@ then fill in `~/.chand-em/config.json` and run `python3 chand_em.py` from `~/.ch
 
 ## use
 
-menu:
+### chand_em.py — vexnum driver + signup menu
 
 ```text
 1  auto run    acquire numbers and create accounts
@@ -86,6 +100,31 @@ python3 chand_em.py --run 5 --folder /sdcard/exports --password 'YourPass#1'
 `--workers` is how many signups run at once. acquisition is one stream from the
 bot; the signup side is what parallelises.
 
+### chand_numbers.py — numbers tool
+
+two modes: `1` auto number (vexnum bot feeder through `chand_em.EmSource`),
+`2` numbers file (one number per line).
+
+```bash
+python3 chand_numbers.py                # interactive menu
+python3 chand_numbers.py --file numbers.txt --run 5
+```
+
+### nameforge.py — identity forge
+
+combinatorial first/last name identities, ~5.2B total.
+
+```bash
+python3 nameforge.py
+```
+
+### uid_scan — facebook uid scanner
+
+`./uid_scan` (built from `uid_scan.cpp` when g++ was present) or `python3 uid_scan.py`.
+menu: `1 scan`, `2 settings`, `3 view records`, `4 clean duplicates`, `0 exit`.
+scan prompts a folder then a target live count; target mode walks until N new
+accounts.
+
 ## what it writes
 
 `accounts.xlsx` in the chosen folder, one row per account:
@@ -105,20 +144,30 @@ history goes to `number_runs.jsonl` next to the workbook.
 chand-em
 ├─ chand_em.py        menu, vexnum driver, signup loop
 ├─ chand_fast.py      http registration + xlsx writer
+├─ chand_bypass.py    browser automation (chrome/firefox) for signup + otp
+├─ chand_numbers.py   numbers tool: auto vexnum / numbers file
+├─ nameforge.py       combinatorial identity forge
+├─ uid_scan.cpp       uid scanner source (C++17)
+├─ uid_scan.py        uid scanner (stdlib only)
 ├─ login_step1.py     request the telegram code
 ├─ login_step2.py     finish the login
 ├─ install.sh         one line setup
-└─ config.example.json
+├─ setup.sh          auto setup: config, uid_scan build, login
+├─ config.example.json  telegram login config template
+└─ chand_config.example.json  browser tool config template
 ```
 
 ## config
 
 | key | purpose |
 | --- | --- |
-| `api_id` / `api_hash` | telegram app credentials |
-| `phone` | telegram account number |
-| `session` | session file name |
-| `target_bot` | the OTP bot to drive |
-| `start_command` | command that opens its menu |
+| `api_id` / `api_hash` | telegram app credentials (`config.json`) |
+| `phone` | telegram account number (`config.json`) |
+| `session` | session file name (`config.json`) |
+| `target_bot` | the OTP bot to drive (`config.json`) |
+| `start_command` | command that opens its menu (`config.json`) |
+| `mail` | otp service: mailtm / imap / manual (`chand_config.json`) |
+| `engine` | browser: auto / chrome / firefox (`chand_config.json`) |
 
-`config.json` and the session files stay local and are git-ignored.
+`config.json`, `chand_config.json`, `auth_state.json` and the session files stay
+local and are git-ignored.
