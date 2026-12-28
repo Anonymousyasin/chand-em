@@ -89,10 +89,14 @@ chaquopy {
             src = true
         }
         pip {
+            // Telethon's dependency pyaes publishes only an sdist, which
+            // Chaquopy cannot resolve on this host. pyaes is vendored under
+            // src/main/python/pyaes, so install the rest without deps.
+            options "--no-deps"
             // Required by the optional Vexnum feed (chand_em.py).
             install "telethon"
-            // Gives CPython a usable CA bundle on Android for Telethon and the checker.
-            install "certifi"
+            install "rsa"
+            install "pyasn1"
         }
     }
 }

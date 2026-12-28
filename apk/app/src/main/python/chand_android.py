@@ -12,12 +12,6 @@ from java import jclass
 Bridge = jclass("com.chand.numbers.ChandBrowser")
 App = jclass("com.chand.numbers.AppBridge")
 
-try:
-    import certifi
-    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
-except Exception:
-    pass
-
 _TEE_INSTALLED = False
 _CORE_ROOT = None
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
