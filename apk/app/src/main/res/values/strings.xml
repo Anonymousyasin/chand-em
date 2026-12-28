@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">chand numbers</string>
+    <string name="eyebrow">STANDALONE / EMBEDDED</string>
+    <string name="title">chand numbers</string>
+    <string name="subtitle">Facebook phone-number signup with Python and the Firefox engine built in. Feed a numbers file or the Vexnum bot, create accounts lane by lane, and record every result in accounts.xlsx.</string>
+    <string name="storage_label">STORAGE</string>
+    <string name="grant_storage">Grant storage access</string>
+    <string name="storage_private">App-private storage. Grant All files access to read number files and write /sdcard/AUTO_CREATE_CHAND/exports.</string>
+    <string name="storage_external">Writing to AUTO_CREATE_CHAND</string>
+    <string name="last_action">STATUS</string>
+    <string name="source_label">NUMBER SOURCE</string>
+    <string name="source_file">Numbers file</string>
+    <string name="source_vexnum">Vexnum bot</string>
+    <string name="numbers_file_label">NUMBERS FILE (one phone number per line)</string>
+    <string name="numbers_file_hint">/sdcard/AUTO_CREATE_CHAND/numbers.txt</string>
+    <string name="pick_file">Pick file</string>
+    <string name="vexnum_dir_label">VEXNUM FOLDER (config.json + session)</string>
+    <string name="vexnum_dir_hint">/sdcard/AUTO_CREATE_CHAND/em</string>
+    <string name="vexnum_service_label">VEXNUM SERVICE</string>
+    <string name="vexnum_service_default">FACEBOOK 1</string>
+    <string name="limit_label">LIMIT / COUNT</string>
+    <string name="limit_hint">0 = all</string>
+    <string name="workers_label">WORKERS</string>
+    <string name="workers_default">1</string>
+    <string name="retries_label">RETRIES</string>
+    <string name="retries_default">1</string>
+    <string name="delay_label">DELAY SEC</string>
+    <string name="delay_default">0</string>
+    <string name="password_label">PASSWORD (BLANK = RANDOM)</string>
+    <string name="password_hint">optional shared password</string>
+    <string name="twofa_label">Generate a 2FA secret per account</string>
+    <string name="run">Start run</string>
+    <string name="stop">Stop</string>
+    <string name="dashboard_label">LIVE RUN</string>
+    <string name="dashboard_idle">No active run. Configure a source and press Start run.</string>
+    <string name="detail_title">LATEST ACCOUNT</string>
+    <string name="uid_label">UID</string>
+    <string name="url_label">PROFILE</string>
+    <string name="pass_label">PASSWORD</string>
+    <string name="twofa_key_label">2FA KEY</string>
+    <string name="code_label">2FA CODE</string>
+    <string name="cookie_label">COOKIE</string>
+    <string name="xlsx_label">WORKBOOK</string>
+    <string name="output_label">ACTIVITY LOG</string>
+    <string name="open_folder">Copy AUTO_CREATE_CHAND path</string>
+    <string name="open_workbook">Copy workbook path</string>
+    <string name="source">Source and docs on GitHub</string>
+    <string name="footnote">Records go to AUTO_CREATE_CHAND/exports/accounts.xlsx. Vexnum mode needs config.json and an authorized Telegram session in the Vexnum folder. No Termux or shell required.</string>
+    <string name="manual_eyebrow">MANUAL ACCOUNT</string>
+    <string name="manual_title">one account</string>
+    <string name="manual_subtitle">Create a single Facebook account from a number typed or pasted here. Names and password can be left blank to generate them.</string>
+    <string name="manual_number_label">PHONE NUMBER</string>
+    <string name="manual_number_hint">+12345678901</string>
+    <string name="manual_first_label">FIRST NAME (optional)</string>
+    <string name="manual_last_label">LAST NAME (optional)</string>
+    <string name="manual_password_label">PASSWORD (blank = random)</string>
+    <string name="manual_run">Create account</string>
+    <string name="totp_eyebrow">2FA TOOL</string>
+    <string name="totp_title">one-time code</string>
+    <string name="totp_subtitle">Generate the current 6-digit code from a base32 secret.</string>
+    <string name="totp_secret_label">BASE32 SECRET</string>
+    <string name="totp_secret_hint">JBSWY3DPEHPK3PXP</string>
+    <string name="totp_button">Generate code</string>
+    <string name="totp_idle">Paste a base32 secret and tap Generate code.</string>
+    <string name="records_eyebrow">ACCOUNT KEEPER</string>
+    <string name="records_title">records</string>
+    <string name="records_subtitle">View accounts.xlsx and check accounts. Dead rows can be removed from the workbook.</string>
+    <string name="records_label">WORKBOOK PATH</string>
+    <string name="records_hint">/sdcard/AUTO_CREATE_CHAND/exports/accounts.xlsx</string>
+    <string name="records_refresh">Load records</string>
+    <string name="records_check">Check accounts</string>
+    <string name="records_idle">Tap Load records to read the workbook.</string>
+    <string name="tab_run">Run</string>
+    <string name="tab_tools">Manual &amp; 2FA</string>
+    <string name="tab_records">Records</string>
+</resources>

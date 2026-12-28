@@ -10,3 +10,17 @@ uid_scan
 number_runs.jsonl
 state/
 profiles/
+
+# android
+apk/.gradle/
+apk/build/
+apk/app/build/
+apk/local.properties
+apk/app/src/main/python/chand_bypass.py
+apk/app/src/main/python/chand_numbers.py
+apk/app/src/main/python/chand_em.py
+apk/app/src/main/python/chand_fast.py
+apk/app/src/main/python/nameforge.py
+*.apk
+*.keystore
+*.p12

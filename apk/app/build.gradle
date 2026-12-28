@@ -1,0 +1,123 @@
+plugins {
+    id "com.android.application"
+    id "com.chaquo.python"
+}
+
+def appVersionName = (project.findProperty("versionName") ?: "1.0.0").toString()
+def appVersionCode = (project.findProperty("versionCode") ?: "1").toString().toInteger()
+
+android {
+    namespace "com.chand.numbers"
+    compileSdk 36
+    buildToolsVersion "36.0.0"
+
+    defaultConfig {
+        applicationId "com.chand.numbers"
+        minSdk 26
+        targetSdk 36
+        versionCode appVersionCode
+        versionName appVersionName
+
+        ndk {
+            abiFilters "arm64-v8a", "armeabi-v7a"
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    def releaseStoreFile = project.findProperty("storeFile")
+    def hasReleaseSigning = releaseStoreFile != null &&
+            project.file(releaseStoreFile).isFile()
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile project.file(releaseStoreFile)
+                storeType "PKCS12"
+                storePassword project.findProperty("storePassword")
+                keyAlias project.findProperty("keyAlias")
+                keyPassword project.findProperty("keyPassword")
+                enableV1Signing false
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-debug"
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+            // CI provides the stable release keystore; local builds without it
+            // fall back to the debug key so they still install for testing.
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += [
+                    "META-INF/DEPENDENCIES",
+                    "META-INF/LICENSE*",
+                    "META-INF/NOTICE*",
+                    "META-INF/*.version"
+            ]
+            pickFirsts += ["META-INF/*.kotlin_module"]
+            merges += ["META-INF/services/*"]
+        }
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.11"
+        pyc {
+            src = true
+        }
+        pip {
+            // Required by the optional Vexnum feed (chand_em.py).
+            install "telethon"
+            // Gives CPython a usable CA bundle on Android for Telethon and the checker.
+            install "certifi"
+        }
+    }
+}
+
+dependencies {
+    // Last GeckoView line built against compileSdk 36; 155+ require SDK 37 / AGP 9.
+    implementation "org.mozilla.geckoview:geckoview:153.0.20260810162159"
+}
+
+// The Python tools at the repository root are the single source of truth.
+// They are copied into the Chaquopy source set on every build so the APK can
+// never ship a stale payload.
+def stagePayload = tasks.register("stagePayload", Copy) {
+    from(rootProject.file("..")) {
+        include "chand_bypass.py", "chand_numbers.py", "chand_em.py", "chand_fast.py", "nameforge.py"
+    }
+    into layout.projectDirectory.dir("src/main/python")
+}
+
+tasks.named("preBuild").configure {
+    dependsOn stagePayload
+}
+
+// The generated Python lives inside the Python source set, so every Chaquopy
+// merge task must wait for the staging copy instead of relying on task order.
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("PythonSources") }.configureEach {
+    dependsOn stagePayload
+}

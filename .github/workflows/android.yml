@@ -1,0 +1,131 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+    paths:
+      - "chand_numbers.py"
+      - "chand_bypass.py"
+      - "chand_em.py"
+      - "chand_fast.py"
+      - "nameforge.py"
+      - "apk/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build standalone APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Building version $(grep '^name=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)"
+
+      - name: Materialize stable release keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::ANDROID_KEYSTORE_B64 is not configured; refusing to build an unstably signed APK"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/chand-numbers-release.p12"
+          chmod 600 "$RUNNER_TEMP/chand-numbers-release.p12"
+          ls -l "$RUNNER_TEMP/chand-numbers-release.p12"
+
+      - name: Build release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle -p apk assembleRelease \
+            -PversionName="${{ steps.version.outputs.name }}" \
+            -PversionCode="${{ github.run_number }}" \
+            -PstoreFile="$RUNNER_TEMP/chand-numbers-release.p12" \
+            -PstorePassword="$STORE_PASSWORD" \
+            -PkeyAlias="$KEY_ALIAS" \
+            -PkeyPassword="$KEY_PASSWORD" \
+            --no-daemon --stacktrace
+
+      - name: Verify APK signature
+        shell: bash
+        env:
+          EXPECTED_CERT_SHA256: "77a05d39c2b23d07def9475f7f8dd91c7d938f3edde3f6caf27f6535d34f3f5d"
+        run: |
+          APK="apk/app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs "$APK" | tee "$RUNNER_TEMP/certs.txt"
+          CERT=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/certs.txt" | head -1)
+          echo "Signing cert SHA-256: $CERT"
+          if [ "$CERT" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::APK is not signed with the stable chand numbers release key"
+            exit 1
+          fi
+
+      - name: Package artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp apk/app/build/outputs/apk/release/app-release.apk \
+             "dist/chand-numbers-${{ steps.version.outputs.name }}.apk"
+          ls -lh dist/
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: chand-numbers-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.apk \
+            --title "chand numbers standalone ${GITHUB_REF_NAME#v}" \
+            --notes "Standalone APK for chand-em: embedded Python, the GeckoView Firefox engine, the numbers dashboard, Vexnum feed, manual account tool, 2FA generator and accounts.xlsx records view. Accounts are created from a phone-number file or the Vexnum bot with the chand-em signup engine and written to exports/accounts.xlsx. Built from ${GITHUB_SHA}."
