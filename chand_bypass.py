@@ -2113,44 +2113,156 @@ return false;
 COMBO_PICK_JS = r"""
 const args = Array.prototype.slice.call(arguments);
 const done = args.pop();
-const labels = args[0] || [];
+const labels = (args[0] || [])
+  .map((s) => String(s).replace(/\s+/g, ' ').trim().toLowerCase())
+  .filter(Boolean);
 const aliases = (args[1] || [])
   .map((s) => String(s).replace(/\s+/g, ' ').trim().toLowerCase())
   .filter(Boolean);
-const budget = Number(args[2] || 1800);
+const budget = Math.max(1800, Number(args[2] || 3500));
 const t0 = Date.now();
-const vis = (e) => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+const softDeadline = t0 + budget;
+const grace = 1200;
+const vis = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
 const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 const low = (s) => norm(s).toLowerCase();
-const labelSet = new Set(labels.map(low));
-const matches = (el) => {
-  const texts = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')];
-  return texts.some((t) => aliases.includes(low(t)));
+const labelSet = new Set(labels);
+const badLabels = new Set(labels.concat([
+  'day', 'month', 'year', 'gender', 'date of birth', 'birthday',
+  'select day', 'select month', 'select year', 'select your gender',
+]));
+const isOwnLabel = (t) => {
+  const l = low(t);
+  return badLabels.has(l) || l.startsWith('select ');
 };
-const pickCombo = () => {
-  for (const label of labels) {
-    const el = document.querySelector('[aria-label="' + label + '"]');
-    if (el) return el;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const findCombo = () => {
+  const all = Array.from(document.querySelectorAll('[aria-label], select'));
+  let cands = all.filter((el) => {
+    if (el.getAttribute('role') === 'listbox') return false;
+    if (!labelSet.has(low(el.getAttribute('aria-label')))) return false;
+    return vis(el);
+  });
+  if (!cands.length) {
+    cands = all.filter((el) => el.getAttribute('role') !== 'listbox' &&
+      labelSet.has(low(el.getAttribute('aria-label'))));
   }
-  const options = Array.from(document.querySelectorAll('[role=combobox], select'));
-  return options.find((el) => labelSet.has(low(el.getAttribute('aria-label')))) || null;
+  cands.sort((a, b) => {
+    const score = (e) => (e.tagName === 'SELECT' ? 3 : 0) +
+      (e.getAttribute('role') === 'combobox' ? 2 : 0) +
+      (e.getAttribute('aria-haspopup') ? 1 : 0);
+    return score(b) - score(a);
+  });
+  return cands[0] || null;
 };
-let opened = false;
-let openedCombo = null;
-let lastScroll = 0;
-let wrapped = false;
-let ticks = 0;
-const tick = () => {
-  ticks += 1;
-  const combo = openedCombo || pickCombo();
-  if (!combo) {
-    if (Date.now() - t0 > Math.min(budget, 900)) return done('');
-    return setTimeout(tick, 25);
-  }
+const displayValue = (combo) => {
+  if (!combo) return '';
   if (combo.tagName === 'SELECT') {
-    const hit = Array.from(combo.options).find((o) =>
-      aliases.includes(low(o.textContent)) || aliases.includes(low(o.value)));
-    if (hit) {
+    const opt = combo.options[combo.selectedIndex];
+    const text = opt ? norm(opt.textContent) : '';
+    return text && !isOwnLabel(text) ? text : '';
+  }
+  const raw = combo.innerText || combo.textContent || '';
+  const lines = String(raw).split('\n').map(norm).filter(Boolean);
+  let value = '';
+  for (const line of lines) {
+    if (isOwnLabel(line)) continue;
+    value = line;
+  }
+  return value;
+};
+const aliasMatch = (text) => aliases.includes(low(text));
+const fire = (el) => {
+  try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+  try { el.focus && el.focus(); } catch (e) {}
+  const types = ['pointerover', 'pointerenter', 'pointerdown', 'mousedown',
+                 'pointerup', 'mouseup', 'click'];
+  for (const type of types) {
+    let ev;
+    try {
+      if (type.startsWith('pointer')) {
+        ev = new PointerEvent(type, {
+          bubbles: type !== 'pointerenter', cancelable: true, view: window,
+          button: 0, buttons: type === 'pointerdown' ? 1 : 0,
+          pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        });
+      } else {
+        ev = new MouseEvent(type, {
+          bubbles: true, cancelable: true, view: window,
+          button: 0, buttons: type === 'mousedown' ? 1 : 0,
+        });
+      }
+      el.dispatchEvent(ev);
+    } catch (e) {}
+  }
+};
+const optionsAll = () => Array.from(document.querySelectorAll('[role=option], option'));
+const hiddenLb = (o) => {
+  const lb = o && o.closest ? o.closest('[role=listbox]') : null;
+  return !!(lb && lb.getAttribute('aria-hidden') === 'true');
+};
+const visibleOptions = () => optionsAll().filter((o) => vis(o) && !hiddenLb(o));
+const optionMatches = (o) => {
+  const txt = low(o.textContent);
+  if (aliases.includes(txt)) return true;
+  const al = low(o.getAttribute('aria-label'));
+  if (al && aliases.includes(al)) return true;
+  const ti = low(o.getAttribute('title'));
+  return !!(ti && aliases.includes(ti));
+};
+const findMatching = () => {
+  const matched = optionsAll().filter(optionMatches);
+  if (!matched.length) return null;
+  const visible = matched.filter((o) => vis(o) && !hiddenLb(o));
+  if (visible.length) return visible[0];
+  const allowed = matched.filter((o) => !hiddenLb(o));
+  return allowed[0] || null;
+};
+const scrollBoxes = (opt) => {
+  const seen = new Set();
+  const boxes = [];
+  const add = (node) => {
+    if (!node || seen.has(node) || node === document.body || node === document.documentElement) return;
+    if (node.scrollHeight > node.clientHeight + 4) { seen.add(node); boxes.push(node); }
+  };
+  let node = opt ? opt.parentElement : null;
+  let hops = 0;
+  while (node && node !== document.body && hops < 8) { add(node); node = node.parentElement; hops += 1; }
+  const lb = opt && opt.closest ? opt.closest('[role=listbox]') : null;
+  if (lb) {
+    add(lb);
+    for (const child of Array.from(lb.querySelectorAll('*'))) {
+      if (child.scrollHeight > child.clientHeight + 4) add(child);
+    }
+  }
+  return boxes;
+};
+const bringIntoView = (opt) => {
+  try { opt.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+  for (const box of scrollBoxes(opt)) {
+    try {
+      const hr = opt.getBoundingClientRect();
+      const br = box.getBoundingClientRect();
+      if (!hr.height && !hr.width) continue;
+      const target = box.scrollTop + (hr.top - br.top) - (box.clientHeight - hr.height) / 2;
+      box.scrollTop = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, target));
+    } catch (e) {}
+  }
+};
+(async () => {
+  try {
+    let combo = null;
+    const findEnd = Math.min(softDeadline, t0 + 1800);
+    while (true) {
+      combo = findCombo();
+      if (combo) break;
+      if (Date.now() >= findEnd) return done('');
+      await sleep(45);
+    }
+    if (combo.tagName === 'SELECT') {
+      const hit = Array.from(combo.options).find((o) =>
+        aliasMatch(o.textContent) || aliasMatch(o.value));
+      if (!hit) return done('');
       try {
         const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
         if (desc && desc.set) desc.set.call(combo, hit.value); else combo.value = hit.value;
@@ -2159,60 +2271,125 @@ const tick = () => {
       combo.dispatchEvent(new Event('change', { bubbles: true }));
       return done(norm(hit.textContent));
     }
-    return done('');
-  }
-  if (!opened) {
-    opened = true;
-    openedCombo = combo;
-    if (combo.getAttribute('aria-expanded') !== 'true') {
-      try { combo.focus(); } catch (e) {}
-      try { combo.click(); } catch (e) {}
-    }
-  }
-  const all = Array.from(document.querySelectorAll('[role=option]'));
-  let direct = null;
-  for (const o of all) {
-    const txt = low(o.textContent);
-    if (!aliases.includes(txt)) continue;
-    if (!direct) direct = o;
-    if (vis(o)) { direct = o; break; }
-  }
-  if (direct) {
-    try { direct.click(); } catch (e) {}
-    return done(norm(direct.textContent));
-  }
-  const visible = all.filter(vis);
-  if (visible.length && Date.now() - lastScroll > 30) {
-    const seen = new Set();
-    const boxes = [];
-    const add = (node) => {
-      if (!node || seen.has(node) || node === document.body || node === document.documentElement) return;
-      if (node.scrollHeight > node.clientHeight + 8) { seen.add(node); boxes.push(node); }
-    };
-    const box = document.querySelector('[role=listbox]');
-    if (box) add(box);
-    let node = visible[0].parentElement;
-    let hops = 0;
-    while (node && node !== document.body && hops < 6) { add(node); node = node.parentElement; hops += 1; }
-    for (const scrollBox of boxes) {
-      const max = scrollBox.scrollHeight - scrollBox.clientHeight;
-      if (max <= 0) continue;
-      if (scrollBox.scrollTop >= max - 2) {
-        if (!wrapped) { scrollBox.scrollTop = 0; wrapped = true; }
-      } else {
-        scrollBox.scrollTop = Math.min(max, scrollBox.scrollTop + Math.max(180, Math.floor(scrollBox.clientHeight * 1.2)));
+    for (let attempt = 0; attempt < 3; attempt++) {
+      combo = findCombo() || combo;
+      let shown = displayValue(combo);
+      if (aliasMatch(shown)) return done(shown);
+      if (Date.now() > softDeadline + grace) break;
+      const expanded = combo.getAttribute('aria-expanded') === 'true' || visibleOptions().length > 0;
+      if (!expanded) {
+        fire(combo);
+        const waitUntil = Date.now() + 900;
+        let opened = false;
+        while (Date.now() < waitUntil) {
+          await sleep(45);
+          combo = findCombo() || combo;
+          shown = displayValue(combo);
+          if (aliasMatch(shown)) return done(shown);
+          if (combo.getAttribute('aria-expanded') === 'true' || visibleOptions().length > 0) {
+            opened = true;
+            break;
+          }
+        }
+        if (!opened) continue;
       }
+      let clicks = 0;
+      let lastScroll = 0;
+      let wrapped = false;
+      const searchEnd = Math.min(Date.now() + 3200, softDeadline + grace);
+      while (Date.now() < searchEnd) {
+        combo = findCombo() || combo;
+        shown = displayValue(combo);
+        if (aliasMatch(shown)) return done(shown);
+        const openOpts = visibleOptions();
+        const isOpen = combo.getAttribute('aria-expanded') === 'true' || openOpts.length > 0;
+        if (!isOpen) {
+          if (clicks > 0) break;
+          if (Date.now() - t0 > 350) break;
+        }
+        const hit = findMatching();
+        if (hit && vis(hit) && !hiddenLb(hit)) {
+          bringIntoView(hit);
+          const text = norm(hit.textContent);
+          fire(hit);
+          clicks += 1;
+          const checkEnd = Date.now() + 650;
+          while (Date.now() < checkEnd) {
+            await sleep(45);
+            const c2 = findCombo() || combo;
+            const v2 = displayValue(c2);
+            if (aliasMatch(v2)) return done(v2);
+            const stillOpen = c2.getAttribute('aria-expanded') === 'true' || visibleOptions().length > 0;
+            if (!stillOpen) break;
+          }
+          const c3 = findCombo() || combo;
+          const v3 = displayValue(c3);
+          if (aliasMatch(v3)) return done(v3);
+          if (c3.getAttribute('aria-expanded') !== 'true' && visibleOptions().length === 0) break;
+          if (clicks >= 2) break;
+          continue;
+        }
+        if (openOpts.length && Date.now() - lastScroll >= 60) {
+          lastScroll = Date.now();
+          const boxes = scrollBoxes(openOpts[0]);
+          for (const box of boxes) {
+            const max = box.scrollHeight - box.clientHeight;
+            if (max <= 0) continue;
+            if (box.scrollTop >= max - 2) {
+              if (!wrapped) { box.scrollTop = 0; wrapped = true; }
+            } else {
+              box.scrollTop = Math.min(max, box.scrollTop + Math.max(140, Math.floor(box.clientHeight * 0.8)));
+            }
+          }
+        } else if (hit) {
+          bringIntoView(hit);
+        }
+        await sleep(50);
+      }
+      if (Date.now() > softDeadline + grace) break;
     }
-    lastScroll = Date.now();
-  }
-  if (Date.now() - t0 > budget) {
-    try { if (combo.getAttribute('aria-expanded') === 'true') combo.click(); } catch (e) {}
+    const finalCombo = findCombo();
+    const finalValue = displayValue(finalCombo);
+    return done(aliasMatch(finalValue) ? finalValue : '');
+  } catch (e) {
     return done('');
   }
-  setTimeout(tick, 12);
-};
-setTimeout(tick, 12);
+})();
 """
+
+DOB_DEBUG_JS = r"""
+const vis = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const look = /^(select (day|month|year|your gender)|day|month|year|gender)$/i;
+const combos = [];
+const seen = new Set();
+for (const el of document.querySelectorAll('[aria-label], select')) {
+  const lab = norm(el.getAttribute('aria-label'));
+  if (!look.test(lab) || seen.has(el)) continue;
+  seen.add(el);
+  combos.push({
+    label: lab,
+    tag: el.tagName,
+    role: el.getAttribute('role'),
+    expanded: el.getAttribute('aria-expanded'),
+    vis: vis(el),
+    text: norm(el.innerText || el.value || '').slice(0, 40),
+  });
+  if (combos.length >= 8) break;
+}
+const opts = Array.from(document.querySelectorAll('[role=option]'));
+const openOpts = opts.filter((o) => vis(o));
+const dateEl = document.querySelector('input[autocomplete="bday"], input[name="birthday"], input[type="date"]');
+return JSON.stringify({
+  url: location.href.slice(0, 100),
+  combos: combos,
+  options: opts.length,
+  openOptions: openOpts.length,
+  sample: openOpts.slice(0, 12).map((o) => norm(o.textContent)),
+  date: dateEl ? String(dateEl.value || '') : '',
+});
+"""
+
 
 OPTION_PICK_JS = r"""
 const args = Array.prototype.slice.call(arguments);
@@ -2326,32 +2503,16 @@ def _combo_click_fallback(wd, labels):
 def _select_combo(wd, key, value):
     labels = COMBO_LABELS[key]
     aliases = _combo_aliases(key, value)
-    budget = 2800 if key == "year" else 1300
-    for _ in range(2):
-        try:
-            picked = wd.execute_async(
-                COMBO_PICK_JS, [list(labels), aliases, budget],
-                timeout=max(6.0, budget / 1000.0 + 4.0),
-            )
-        except Exception:
-            picked = ""
-        if picked:
-            return True
-        if _combo_click_fallback(wd, labels):
-            try:
-                picked = wd.execute_async(
-                    COMBO_PICK_JS, [list(labels), aliases, budget],
-                    timeout=max(6.0, budget / 1000.0 + 4.0),
-                )
-            except Exception:
-                picked = ""
-            if picked:
-                return True
-        try:
-            wd.press(["\ue00c"])
-        except Exception:
-            pass
-    return False
+    budget = 6000 if key == "year" else 4500
+    timeout = max(7.5, budget / 1000.0 + 5.0)
+    try:
+        picked = wd.execute_async(
+            COMBO_PICK_JS, [list(labels), aliases, budget],
+            timeout=timeout,
+        )
+    except Exception:
+        picked = ""
+    return bool(picked and _combo_value_ok(key, picked, value))
 
 
 def _combo_parts(text):
@@ -2436,11 +2597,16 @@ return String(el.value || '');
                 return True
         mode = "combos"
 
+    dob_started = time.time()
     for round_no in range(2):
+        if time.time() - dob_started > 35.0:
+            break
         parts = read_parts()
         if ready_and_ok(parts):
             break
         for index, key in enumerate(keys):
+            if time.time() - dob_started > 35.0:
+                break
             current = parts[index] if index < len(parts) else "?"
             if _combo_value_ok(key, current, wanted[key]):
                 continue
@@ -2456,7 +2622,12 @@ return String(el.value || '');
     combo_text = wd.execute(COMBO_READ_JS) or ""
     parts = _combo_parts(combo_text)
     if not ready_and_ok(parts):
-        log(f"[!] dob not set: {combo_text}")
+        debug = ""
+        try:
+            debug = str(wd.execute(DOB_DEBUG_JS) or "")
+        except Exception as exc:
+            debug = f"debug error: {type(exc).__name__}: {str(exc)[:100]}"
+        log(f"[!] dob not set: {combo_text} | {debug[:800]}")
         raise RuntimeError(f"dob not set: {combo_text}")
     log(f"[*] dob {combo_text}")
     email_value = filled.get("email") or ""
