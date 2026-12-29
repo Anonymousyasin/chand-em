@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ink">#12100E</color>
-    <color name="panel">#1D1A16</color>
-    <color name="bone">#EDE6DB</color>
-    <color name="muted">#9C9184</color>
-    <color name="ember">#D97742</color>
-    <color name="clay">#C96A5B</color>
-    <color name="moss">#5A6B4F</color>
+    <color name="ink">#07080A</color>
+    <color name="panel">#101217</color>
+    <color name="panel2">#151922</color>
+    <color name="line">#202530</color>
+    <color name="bone">#F5F7FA</color>
+    <color name="muted">#8A92A0</color>
+    <color name="dim">#59606D</color>
+    <color name="ember">#D6FF4B</color>
+    <color name="clay">#FF6B6B</color>
+    <color name="moss">#8FE3A8</color>
 </resources>

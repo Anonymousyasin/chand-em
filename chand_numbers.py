@@ -310,6 +310,21 @@ def save_state(path, record):
         handle.write(json.dumps(record) + "\n")
 
 
+DONE_STATUSES = ("confirmed", "created", "otp", "unconfirmed")
+
+
+def record_done(record):
+    if not isinstance(record, dict):
+        return False
+    if str(record.get("uid") or "").strip():
+        return True
+    return str(record.get("status") or "").strip().lower() in DONE_STATUSES
+
+
+def account_saved(uid, status):
+    return bool(str(uid or "").strip()) or str(status or "").strip().lower() in DONE_STATUSES
+
+
 def state_path():
     return os.path.join(cb.FOLDER_PATH, STATE_NAME)
 
@@ -529,10 +544,17 @@ class Dashboard:
             lane["stage"] = "landed" if ok else "failed"
             number = lane.get("number") or ""
             if ok:
-                lane["uid"] = str(detail or "")
-                text = f"{number}  landed"
-                if detail:
-                    text += f"  ·  uid {detail}"
+                info = str(detail or "").strip()
+                if info.isdigit():
+                    lane["uid"] = info
+                    text = f"{number}  landed  ·  uid {info}"
+                else:
+                    lane["uid"] = ""
+                    if info == "otp":
+                        text = f"{number}  saved at otp"
+                    else:
+                        extra = "" if info in ("", "saved") else f"  ·  {info}"
+                        text = f"{number}  saved{extra}"
                 self._event_locked(wid, text, "ok", now)
             else:
                 info = str(detail or "").strip()
@@ -621,6 +643,9 @@ class Dashboard:
                     if uid_match:
                         lane["uid"] = uid_match.group(1)
                         lane["detail"] = "uid " + lane["uid"]
+                elif "otp page reached" in low:
+                    lane["stage"] = "confirm"
+                    lane["detail"] = "otp saved"
                 elif "confirmation page" in low:
                     lane["stage"] = "confirm"
                     lane["detail"] = "confirmation"
@@ -807,8 +832,8 @@ class Dashboard:
                 lane_elapsed = max(0.0, end - lane["started"])
             else:
                 lane_elapsed = 0.0
-            if stage == "landed" and lane["uid"]:
-                detail = "uid " + lane["uid"]
+            if stage == "landed":
+                detail = ("uid " + lane["uid"]) if lane["uid"] else (lane["detail"] or "saved")
             elif stage == "failed":
                 detail = lane["detail"] or "failed"
             elif stage == "confirm":
@@ -951,7 +976,7 @@ def _sleep_stop(stop, seconds):
 
 def _plan_card(numbers_file, pending, state, xlsx, cfg, engine, workers, dry_run=False):
     width, _ = terminal_size()
-    done = len([record for record in state.values() if record.get("uid")])
+    done = len([record for record in state.values() if record_done(record)])
     lines = [
         "",
         row(width, [("C H A N D", T.BOLD, T.CLAY), ("  /  ", T.RULE),
@@ -1007,7 +1032,7 @@ def run_numbers(numbers_file, password, xlsx_path="", engine="auto", limit=0, st
         for index, number in enumerate(numbers, 1):
             if index < start:
                 continue
-            if not redo and (state.get(number) or {}).get("uid"):
+            if not redo and record_done(state.get(number)):
                 continue
             pending.append(number)
         cap = int(limit or 0) or len(pending)
@@ -1041,7 +1066,7 @@ def run_numbers(numbers_file, password, xlsx_path="", engine="auto", limit=0, st
     started = time.time()
     ensure_log_patch()
 
-    done_before = len([record for record in state.values() if record.get("uid")])
+    done_before = len([record for record in state.values() if record_done(record)])
     dash = Dashboard(
         total=total, workers=worker_count, mode=mode_label, source=source_label,
         workbook=xlsx, engine=cb.choose_engine(cfg), state_done=done_before,
@@ -1096,11 +1121,12 @@ def run_numbers(numbers_file, password, xlsx_path="", engine="auto", limit=0, st
                     "status": status,
                     "ts": int(time.time()),
                 }
-                if uid:
+                if account_saved(uid, status):
                     with _LOG_LOCK:
                         try:
-                            cb.save_account(mailbox, account_password, first, last, uid, status,
-                                            cookies, cfg)
+                            status = cb.save_account(
+                                mailbox, account_password, first, last, uid, status,
+                                cookies, cfg)
                         except Exception as exc:
                             dash.note(f"save failed · {type(exc).__name__}: {str(exc)[:70]}", "err")
                         try:
@@ -1110,7 +1136,7 @@ def run_numbers(numbers_file, password, xlsx_path="", engine="auto", limit=0, st
                         counters["made"] += 1
                         counters["finished"] += 1
                         dash.sync(made=counters["made"], finished=counters["finished"])
-                    dash.worker_done(wid, True, str(uid))
+                    dash.worker_done(wid, True, str(uid) or str(status or "saved"))
                     succeeded = True
                     break
                 with _LOG_LOCK:
@@ -1195,7 +1221,7 @@ def _brand_lines(width, tag="", subtitle=""):
 def menu_frame(prefs):
     width, height = terminal_size()
     state = load_state(state_path())
-    done = sum(1 for record in state.values() if record.get("uid"))
+    done = sum(1 for record in state.values() if record_done(record))
     cfg = cb.load_config()
     xlsx = cb.asset_path(prefs.get("xlsx_path") or cfg.get("xlsx_path", "exports/accounts.xlsx"))
     numbers = prefs.get("numbers") or ""
@@ -1206,7 +1232,7 @@ def menu_frame(prefs):
     if numbers and os.path.exists(numbers):
         listed = load_numbers(numbers)
         total = len(listed)
-        pending = sum(1 for n in listed if not (state.get(n) or {}).get("uid"))
+        pending = sum(1 for n in listed if not record_done(state.get(n)))
         number_tile = ("numbers", f"{pending} to run",
                        f"{total} in file · {os.path.basename(numbers)}",
                        (T.BOLD, T.MOSS if pending else T.BONE))
@@ -1377,7 +1403,7 @@ def next_pending(prefs):
         return ""
     state = load_state(state_path())
     for number in load_numbers(numbers_file):
-        if not (state.get(number) or {}).get("uid"):
+        if not record_done(state.get(number)):
             return number
     return ""
 
@@ -1389,11 +1415,11 @@ def manual_account(prefs, number=None, first=None, last=None, password=None):
     number = number if number is not None else prompt("number", next_pending(prefs))
     if not number:
         print(f"  {S('no number given', T.RED)}")
-        return
+        return "", "failed"
     digits = "".join(ch for ch in number if ch.isdigit())
     if len(digits) < 7:
         print(f"  {S('not a valid number', T.RED)}")
-        return
+        return "", "failed"
     number = "+" + digits
     default_first, default_last, sex, dob = cb.pick_identity()
     first = first if first is not None else prompt("first name", default_first)
@@ -1439,26 +1465,29 @@ def manual_account(prefs, number=None, first=None, last=None, password=None):
             })
         except OSError as exc:
             dash.note(f"state write failed · {str(exc)[:70]}", "err")
-        if uid:
+        saved = account_saved(uid, status)
+        if saved:
             try:
-                cb.save_account(mailbox, password, first, last, uid, status, cookies, cfg)
+                status = cb.save_account(
+                    mailbox, password, first, last, uid, status, cookies, cfg)
             except Exception as exc:
                 dash.note(f"save failed · {type(exc).__name__}: {str(exc)[:70]}", "err")
-            dash.worker_done(1, True, str(uid))
+            dash.worker_done(1, True, str(uid) or str(status or "saved"))
         else:
             dash.worker_done(1, False, status or "failed")
         dash.render(force=True)
         time.sleep(0.15)
     finally:
         dash.stop()
-    if uid:
+    if saved:
+        label = f"uid {uid}" if uid else "saved at otp"
         print(row(width, [(" ",), ("● ", T.MOSS), (f"{number}  ", T.BONE),
-                          (f"uid {uid}", T.BOLD, T.BONE)]))
+                          (label, T.BOLD, T.BONE)]))
     else:
         print(row(width, [(" ",), ("● ", T.RED), (f"{number}  ", T.BONE),
                           ("no account landed", T.MUTED)]))
     print()
-    return uid
+    return uid, status
 
 
 # ------------------------------------------------------------------ menu

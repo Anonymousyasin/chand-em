@@ -113,10 +113,9 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return undefined;
   }
   const tab = sender && sender.tab;
+  // GeckoView embeds one cookie jar and may omit tab.cookieStoreId; query the
+  // default store instead of rejecting the page-bridge cookie request.
   const storeId = tab && tab.cookieStoreId;
-  if (!storeId) {
-    return Promise.reject(new Error("no cookie store for page"));
-  }
   if (message.chandCookieOp === "cookies") {
     return cookiesFor("fb", storeId).then((cookies) => cookies.map((cookie) => ({
       name: cookie.name,

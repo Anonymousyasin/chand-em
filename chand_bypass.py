@@ -336,7 +336,7 @@ def session_dead(exc):
 
 
 # ------------------------------------------------------------------ xlsx
-XLSX_HEADER = ("uid", "pass", "2fa key", "cookie")
+XLSX_HEADER = ("uid", "pass", "2fa", "cookies")
 XLSX_SHEET = "xl/worksheets/sheet1.xml"
 
 
@@ -363,8 +363,7 @@ def _xsheet(rows):
         '<cols><col min="1" max="1" width="20" customWidth="1"/>'
         '<col min="2" max="2" width="22" customWidth="1"/>'
         '<col min="3" max="3" width="34" customWidth="1"/>'
-        '<col min="4" max="4" width="10" customWidth="1"/>'
-        '<col min="5" max="5" width="120" customWidth="1"/></cols>'
+        '<col min="4" max="4" width="120" customWidth="1"/></cols>'
         f"<sheetData>{body}</sheetData></worksheet>"
     )
 
@@ -435,12 +434,26 @@ def xlsx_read(path):
 
 def xlsx_append(path, uid, password, cookie_header, twofa_secret=""):
     uid = str(uid or "").strip()
-    if not uid:
-        return False
-    rows = xlsx_read(path) or [list(XLSX_HEADER)]
-    if any(row and str(row[0]).strip() == uid for row in rows[1:]):
-        return False
-    rows.append([uid, str(password or ""), str(twofa_secret or ""), str(cookie_header or "")])
+    password = str(password or "")
+    twofa_secret = str(twofa_secret or "")
+    cookie_header = str(cookie_header or "")
+    rows = xlsx_read(path)
+    header = [str(value).strip().lower() for value in (rows[0] if rows else [])]
+    if not rows:
+        rows = [list(XLSX_HEADER)]
+    elif header[:4] != list(XLSX_HEADER):
+        # Keep every workbook on the single four-column account format.
+        rows[0] = list(XLSX_HEADER)
+        rows[1:] = [list(row[:4]) + [""] * (4 - len(row[:4])) for row in rows[1:]]
+    if uid:
+        if any(row and str(row[0]).strip() == uid for row in rows[1:]):
+            return False
+    elif cookie_header:
+        if any(
+            len(row) >= 4 and str(row[3]) == cookie_header for row in rows[1:]
+        ):
+            return False
+    rows.append([uid, password, twofa_secret, cookie_header])
     xlsx_write(path, rows)
     return True
 
@@ -480,6 +493,134 @@ def xlsx_merge(target, sources, dedupe=True):
         order = list(XLSX_HEADER)
     xlsx_write(target, [order] + [[record.get(column, "") for column in order] for record in merged])
     return {"target": target, "sources": used, "rows": len(merged)}
+
+
+# ------------------------------------------------------------------ page uid/cookies
+UID_JS = r"""
+const out = {};
+const add = (name, value, score) => {
+  const m = String(value || '').trim().match(/^\d{5,20}$/);
+  if (!m) return;
+  let bonus = score;
+  if (/^1000\d{11,}$/.test(m[0])) bonus += 5;
+  out.candidates = out.candidates || [];
+  out.candidates.push({ name: name, uid: m[0], score: bonus });
+};
+const scan = (name, text, score, patterns) => {
+  if (!text) return;
+  for (const pat of patterns) {
+    const m = String(text).match(pat);
+    if (m && m[1]) {
+      add(name, m[1], score);
+      return;
+    }
+  }
+};
+try {
+  const raw = String(document.cookie || '');
+  const m = raw.match(/(?:^|;\s*)c_user=([^;]+)/);
+  if (m) add('cookie', decodeURIComponent(m[1]), 110);
+  out.cookie_uid = m ? decodeURIComponent(m[1]) : '';
+} catch (e) {}
+try {
+  const meta = document.getElementById('__eqmc');
+  const m = String(meta && meta.textContent || '').match(/__user=(\d{5,20})/);
+  if (m) add('meta', m[1], 105);
+} catch (e) {}
+try {
+  const stored = sessionStorage.getItem('__chand_uid') || '';
+  const m = stored.match(/(\d{5,20})/);
+  if (m) add('session', m[1], 115);
+} catch (e) {}
+try {
+  const direct = String(window.__chandUid || '');
+  const m = direct.match(/(\d{5,20})/);
+  if (m) add('window', m[1], 118);
+} catch (e) {}
+try {
+  const keys = ['__user', 'user_id', 'userid', 'uid', 'actor_id', 'fbid',
+    'profile_id', 'account_id', 'viewer_id'];
+  const fields = document.querySelectorAll('input[name], meta[name], meta[property]');
+  for (const el of fields) {
+    const key = String(el.getAttribute('name') || el.getAttribute('property') || '').toLowerCase();
+    if (keys.indexOf(key) === -1) continue;
+    const value = el.getAttribute('content') || el.value || '';
+    add('field:' + key, value, 108);
+  }
+} catch (e) {}
+const strong = [
+  /"c_user"\s*:\s*"?(\d{5,20})/,
+  /"__user"\s*:\s*"?(\d{5,20})/,
+  /"actor_id"\s*:\s*"?(\d{5,20})/,
+];
+const medium = [
+  /"(?:user_id|userId|userID|USER_ID|profile_id|profileId|account_id|accountId|uid|fbid|facebook_id|viewer_id|viewerId)"\s*:\s*"?(\d{5,20})/,
+  /"user"\s*:\s*\{[^{}]{0,300}?"id"\s*:\s*"?(\d{5,20})/,
+];
+const links = [
+  /profile\.php\?id=(\d{5,20})/,
+  /[?&](?:__user|user_id|userid|uid|account_id|profile_id)=(\d{5,20})/,
+];
+const sources = [];
+try { sources.push(['page', document.documentElement ? document.documentElement.outerHTML : '', 90]); } catch (e) {}
+try { sources.push(['gql', JSON.stringify(window.__gql || []), 100]); } catch (e) {}
+try { sources.push(['net', JSON.stringify(window.__net || []), 100]); } catch (e) {}
+try {
+  const urls = performance.getEntriesByType('resource').map((e) => e.name).join('\n');
+  sources.push(['resources', urls, 60]);
+} catch (e) {}
+try { sources.push(['location', String(location.href || ''), 85]); } catch (e) {}
+try { sources.push(['referrer', String(document.referrer || ''), 70]); } catch (e) {}
+for (const [name, text, score] of sources) {
+  scan(name, text, score + 10, strong);
+  scan(name, text, score, medium);
+  scan(name, text, score - 10, links);
+}
+const seen = new Set();
+const candidates = (out.candidates || []).filter((item) => {
+  if (seen.has(item.uid)) return false;
+  seen.add(item.uid);
+  return true;
+}).sort((a, b) => b.score - a.score);
+out.candidates = candidates.slice(0, 8);
+out.uid = candidates.length ? candidates[0].uid : '';
+out.html_uid = candidates.length && candidates[0].name !== 'cookie'
+  ? candidates[0].uid : '';
+return JSON.stringify(out);
+"""
+
+
+def _page_uid(wd):
+    try:
+        data = json.loads(str(wd.execute(UID_JS) or "{}"))
+    except Exception:
+        data = {}
+    value = str(data.get("uid") or "").strip()
+    if value.isdigit():
+        return value
+    for key in ("cookie_uid", "html_uid", "meta_uid", "session_uid"):
+        value = str(data.get(key) or "").strip()
+        if value.isdigit():
+            return value
+    return ""
+
+
+def collect_cookies(wd):
+    try:
+        cookies = wd.cookie_dict()
+    except Exception:
+        cookies = {}
+    if not isinstance(cookies, dict):
+        cookies = {}
+    try:
+        raw = str(wd.execute("return document.cookie || '';") or "")
+    except Exception:
+        raw = ""
+    for part in raw.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if name and sep and name not in cookies:
+            cookies[name] = value
+    return cookies
 
 
 # ------------------------------------------------------------------ totp
@@ -2874,16 +3015,50 @@ def register_account(mailbox, password, first, last, sex, dob, interactive=True,
         log("[*] submitting form")
         try:
             wd.execute(r"""
-window.__gql = [];
+window.__gql = window.__gql || [];
+window.__net = window.__net || [];
+const grab = (url, status, text) => {
+  const body = String(text || '').slice(0, 9000);
+  const item = {url: String(url || '').slice(0, 300), status: status, body: body};
+  if (String(url || '').indexOf('/api/graphql') !== -1) window.__gql.push(item);
+  if (window.__net.length < 48) window.__net.push(item);
+  const pats = [
+    /"c_user"\s*:\s*"?(\d{5,20})/,
+    /"__user"\s*:\s*"?(\d{5,20})/,
+    /"actor_id"\s*:\s*"?(\d{5,20})/,
+    /"(?:user_id|userId|userID|profile_id|account_id|uid|fbid)"\s*:\s*"?(\d{5,20})/
+  ];
+  for (const pat of pats) {
+    const m = body.match(pat);
+    if (m) {
+      try { sessionStorage.setItem('__chand_uid', m[1]); } catch (e) {}
+      try { window.__chandUid = m[1]; } catch (e) {}
+      break;
+    }
+  }
+};
 const of = window.fetch;
 window.fetch = function() {
   const a = arguments;
   const url = typeof a[0] === 'string' ? a[0] : (a[0] && a[0].url);
-  if (String(url).indexOf('/api/graphql') === -1) return of.apply(this, a);
   return of.apply(this, a).then((r) => {
-    r.clone().text().then((t) => window.__gql.push({status: r.status, body: String(t).slice(0, 1500)}), () => {});
+    try {
+      r.clone().text().then((t) => grab(url, r.status, t), () => {});
+    } catch (e) {}
     return r;
   });
+};
+const xo = XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open = function(method, url) {
+  this.__chandUrl = url;
+  return xo.apply(this, arguments);
+};
+const xs = XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.send = function() {
+  this.addEventListener('load', function() {
+    try { grab(this.__chandUrl, this.status, this.responseText); } catch (e) {}
+  });
+  return xs.apply(this, arguments);
 };
 return 'gql hook';
 """)
@@ -2898,10 +3073,12 @@ return 'gql hook';
         # fast poll: keep watching, re-fire the button while time remains
         started_submit = time.time()
         next_fire = 2
+        poll_tick = 0
         while time.time() - started_submit < 8:
+            poll_tick += 1
             if _android_stopped():
                 raise RuntimeError("stopped")
-            if wd.cookie_dict().get("c_user"):
+            if poll_tick % 4 == 0 and collect_cookies(wd).get("c_user"):
                 break
             url = wd.url().lower()
             if "/reg" not in url and "/r.php" not in url:
@@ -2909,9 +3086,11 @@ return 'gql hook';
             if page_error(read_body(wd)):
                 break
             if time.time() - started_submit > next_fire:
+                if on_confirm_page(wd):
+                    break
                 try:
                     gql = wd.execute("return JSON.stringify(window.__gql || []);")
-                    log(f"[gql] {gql}")
+                    log(f"[gql] {str(gql or '')[:400]}")
                 except Exception:
                     pass
                 log("[!] submit did not advance · firing again")
@@ -2927,7 +3106,8 @@ return 'gql hook';
 
         fast = (confirm_mode or "landed") == "landed"
         confirm_seen = False
-        deadline = time.time() + (40 if fast else 75)
+        confirm_at = 0.0
+        deadline = time.time() + (35 if fast else 75)
         tick = 0
         while time.time() < deadline:
             tick += 1
@@ -2935,10 +3115,9 @@ return 'gql hook';
                 raise RuntimeError("stopped")
             if tick % 40 == 0 and not wd.alive():
                 raise RuntimeError("browser session died after submit")
-            cookies = wd.cookie_dict()
-            if cookies.get("c_user"):
-                url = wd.url().lower()
-                if "/reg" not in url and "/r.php" not in url:
+            if tick % 4 == 0:
+                cookies = collect_cookies(wd)
+                if cookies.get("c_user"):
                     uid = cookies["c_user"]
                     phase(f"uid {uid} landed")
                     return uid, "created", cookies
@@ -2948,20 +3127,45 @@ return 'gql hook';
                 if page_error(body):
                     raise RuntimeError(f"signup rejected: {page_error(body)}")
                 if on_confirm_page(wd):
-                    confirm_seen = True
-                    if not fast:
+                    if not confirm_seen:
+                        confirm_seen = True
+                        confirm_at = time.time()
+                        log("[*] otp verification page reached")
+                    if fast:
+                        uid = _page_uid(wd)
+                        if uid:
+                            cookies = collect_cookies(wd)
+                            cookies["c_user"] = uid
+                            log(f"[+] uid {uid} landed")
+                            return uid, "created", cookies
+                        if confirm_at and time.time() - confirm_at >= 1.5:
+                            cookies = collect_cookies(wd)
+                            uid = str(cookies.get("c_user") or "").strip()
+                            if uid:
+                                cookies["c_user"] = uid
+                                log(f"[+] uid {uid} landed")
+                                return uid, "created", cookies
+                            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s)")
+                            return "", "otp", cookies
+                    else:
                         break
             time.sleep(0.25)
 
-        cookies = wd.cookie_dict()
+        cookies = collect_cookies(wd)
         url = wd.url().lower()
-        if cookies.get("c_user") and "/reg" not in url and "/r.php" not in url:
+        if cookies.get("c_user"):
             uid = cookies["c_user"]
             log(f"[+] uid {uid} landed")
             return uid, "created", cookies
 
-        if fast and confirm_seen:
-            raise RuntimeError("no session after landing on confirmation page")
+        if fast and (confirm_seen or on_confirm_page(wd)):
+            uid = _page_uid(wd)
+            if uid:
+                cookies["c_user"] = uid
+                log(f"[+] uid {uid} landed")
+                return uid, "created", cookies
+            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s)")
+            return "", "otp", cookies
         if not confirm_seen and not on_confirm_page(wd):
             raise RuntimeError(f"signup did not advance (url={url[:80]})")
 
@@ -2978,27 +3182,36 @@ return 'gql hook';
         if code:
             fill_code(wd, code)
             for _ in range(35):
-                cookies = wd.cookie_dict()
+                cookies = collect_cookies(wd)
                 if cookies.get("c_user") and not on_confirm_page(wd):
                     uid = cookies["c_user"]
                     log(f"[+] uid {uid} confirmed")
                     return uid, "confirmed", cookies
                 time.sleep(2)
-            cookies = wd.cookie_dict()
+            cookies = collect_cookies(wd)
             body = wd.body()
             if "incorrect" in body.lower() or "wrong" in body.lower():
                 log("[!] code rejected")
+            if not cookies.get("c_user"):
+                page_uid = _page_uid(wd)
+                if page_uid:
+                    cookies["c_user"] = page_uid
             if cookies.get("c_user"):
                 uid = cookies["c_user"]
                 log(f"[!] still on confirmation page, saving uid {uid} as unconfirmed")
                 return uid, "unconfirmed", cookies
             raise RuntimeError("confirmation did not complete")
-        cookies = wd.cookie_dict()
+        cookies = collect_cookies(wd)
+        if not cookies.get("c_user"):
+            page_uid = _page_uid(wd)
+            if page_uid:
+                cookies["c_user"] = page_uid
         if cookies.get("c_user"):
             uid = cookies["c_user"]
             log(f"[!] no code, saving uid {uid} as unconfirmed")
             return uid, "unconfirmed", cookies
-        raise RuntimeError("no confirmation code available")
+        log(f"[!] no code, saving pass and {len(cookies)} cookie(s) as unconfirmed")
+        return "", "unconfirmed", cookies
     except Exception as exc:
         log(f"[!] registration error: {type(exc).__name__}: {exc}")
         if wd and not ANDROID_EMBEDDED:
@@ -3050,7 +3263,7 @@ def save_account(mailbox, password, first, last, uid, status, cookies, cfg=None)
     header = "; ".join(f"{name}={value}" for name, value in items)
     if isinstance(status, bool):
         status = "confirmed" if status else ("unconfirmed" if uid else "failed")
-    if status not in ("confirmed", "created", "unconfirmed", "failed"):
+    if status not in ("confirmed", "created", "unconfirmed", "otp", "failed"):
         status = "unconfirmed" if uid else "failed"
     record = {
         "status": status,
@@ -3060,7 +3273,8 @@ def save_account(mailbox, password, first, last, uid, status, cookies, cfg=None)
         "uid": str(uid or ""),
         "cookie": header,
     }
-    if uid:
+    saveable = account_saved(uid, status)
+    if saveable:
         if cfg.get("twofa_enroll"):
             secret = generate_secret()
             record["2fa key"] = secret
@@ -3073,9 +3287,17 @@ def save_account(mailbox, password, first, last, uid, status, cookies, cfg=None)
             except Exception as exc:
                 record["xlsx"] = f"failed: {type(exc).__name__}: {exc}"
                 log(f"[!] xlsx append failed: {type(exc).__name__}: {exc}")
-        record["url"] = f"https://www.facebook.com/profile.php?id={uid}"
+        if uid:
+            record["url"] = f"https://www.facebook.com/profile.php?id={uid}"
     show_account(record)
     return status
+
+
+SAVED_STATUSES = ("confirmed", "created", "otp", "unconfirmed")
+
+
+def account_saved(uid, status):
+    return bool(str(uid or "").strip()) or str(status or "").strip().lower() in SAVED_STATUSES
 
 # ------------------------------------------------------------------ main
 def make_mailbox(kind, imap_user, imap_pass, imap_host):
@@ -3161,6 +3383,7 @@ def status_style(status):
     return {
         "confirmed": Palette.MOSS,
         "created": Palette.MOSS,
+        "otp": Palette.MOSS,
         "unconfirmed": Palette.SAND,
         "failed": Palette.CLAY,
     }.get(status, Palette.BONE)
@@ -3186,8 +3409,8 @@ def view_accounts():
             if uid.isdigit():
                 print(field("url", f"https://www.facebook.com/profile.php?id={uid}"))
         print(field("fb pass", rec.get("pass", "-")))
-        print(field("2fa key", rec.get("2fa key", "-")))
-        print(field("cookie", rec.get("cookie", "-")))
+        print(field("2fa", rec.get("2fa") or rec.get("2fa key") or "-"))
+        print(field("cookies", rec.get("cookies") or rec.get("cookie") or "-"))
     if len(rows) > 15:
         print(f"\n  {paint(f'... showing last 15 of {len(rows)}', Palette.DIM, Palette.MUTED)}")
 
@@ -3223,7 +3446,7 @@ def quick_create(cfg, target, shared_password=""):
                 engine=cfg.get("engine", "auto"),
             )
             status = save_account(mailbox, password, first, last, uid, status, cookies, cfg)
-            if uid:
+            if account_saved(uid, status):
                 made += 1
                 if status == "confirmed":
                     confirmed_total += 1
@@ -3784,7 +4007,7 @@ def cli_main(argv=None):
                     engine=cfg.get("engine", "auto"),
                 )
                 status = save_account(mailbox, password, first, last, uid, status, cookies, cfg)
-                if uid:
+                if account_saved(uid, status):
                     made += 1
                     break
                 log("[-] failed, record logged")

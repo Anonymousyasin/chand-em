@@ -271,17 +271,20 @@ def run_manual(cfg_json=""):
         first = str(cfg.get("first") or "").strip() or None
         last = str(cfg.get("last") or "").strip() or None
         password = str(cfg.get("password") or "").strip() or None
-        uid = numbers.manual_account(
+        uid, status = numbers.manual_account(
             prefs, number=number, first=first, last=last, password=password
         )
+        saved = numbers.account_saved(uid, status)
         elapsed = max(1, int(time.time() - started))
         App.finished(json.dumps({
-            "made": 1 if uid else 0,
-            "failed": 0 if uid else 1,
+            "made": 1 if saved else 0,
+            "failed": 0 if saved else 1,
             "target": 1,
             "attempts": 1,
             "seconds": elapsed,
             "uid": str(uid or ""),
+            "status": str(status or ""),
+            "xlsx": str(App.workbookPath()),
         }))
     except Exception as exc:
         text = traceback.format_exc()

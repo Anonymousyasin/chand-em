@@ -558,10 +558,18 @@ public final class ChandBrowser {
         } catch (Exception ignored) {
         }
         WebExtension.Port pagePort = portForLane(key, 8000);
-        if (pagePort == null) {
-            throw new RuntimeException("lane page bridge not ready: " + key);
+        Object value = null;
+        if (pagePort != null) {
+            try {
+                value = command(pagePort, "cookies", null, payload, 12000, key);
+            } catch (Throwable error) {
+                AppBridge.log("[!] page cookie bridge failed (" + key + "): "
+                        + error.getMessage() + "\n");
+            }
         }
-        Object value = command(pagePort, "cookies", null, payload, 30000, key);
+        if (value == null || value == JSONObject.NULL) {
+            value = command(controlPort, "cookies", null, payload, 15000, key);
+        }
         if (value == null || value == JSONObject.NULL) {
             return "[]";
         }
