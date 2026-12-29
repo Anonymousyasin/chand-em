@@ -153,6 +153,18 @@ public final class AppBridge {
         stop = false;
     }
 
+    public static String filesDir() {
+        Context context = appContext;
+        if (context == null) {
+            return "";
+        }
+        try {
+            return context.getFilesDir().getAbsolutePath();
+        } catch (Throwable error) {
+            return "";
+        }
+    }
+
     /** External shared storage when granted, otherwise app-private storage. */
     public static String storageRoot() {
         Context context = appContext;

@@ -607,20 +607,41 @@ def _page_uid(wd):
 
 def collect_cookies(wd):
     try:
-        cookies = wd.cookie_dict()
+        jar = wd.cookie_dict()
     except Exception:
-        cookies = {}
-    if not isinstance(cookies, dict):
-        cookies = {}
+        jar = {}
+    if not isinstance(jar, dict):
+        jar = {}
+    cookies = {}
+    for name, value in jar.items():
+        if not name or value is None:
+            continue
+        key = str(name)
+        text = str(value)
+        if key not in cookies or (not cookies[key] and text):
+            cookies[key] = text
     try:
         raw = str(wd.execute("return document.cookie || '';") or "")
     except Exception:
         raw = ""
     for part in raw.split(";"):
         name, sep, value = part.strip().partition("=")
+        name = name.strip()
         if name and sep and name not in cookies:
-            cookies[name] = value
-    return cookies
+            cookies[name] = value.strip()
+        elif name and sep and name in cookies and not cookies[name] and value.strip():
+            cookies[name] = value.strip()
+    # Keep Facebook's session cookies in a stable, familiar order.
+    preferred = ("fr", "wd", "datr", "c_user", "sb", "xs", "dpr", "m_sess",
+                 "presence", "locale", "spin", "sb", "datr")
+    ordered = {}
+    for name in preferred:
+        if name in cookies and name not in ordered:
+            ordered[name] = cookies[name]
+    for name in sorted(cookies):
+        if name not in ordered:
+            ordered[name] = cookies[name]
+    return ordered
 
 
 # ------------------------------------------------------------------ totp
@@ -3145,7 +3166,7 @@ return 'gql hook';
                                 cookies["c_user"] = uid
                                 log(f"[+] uid {uid} landed")
                                 return uid, "created", cookies
-                            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s)")
+                            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s) [{', '.join(cookies.keys())}]")
                             return "", "otp", cookies
                     else:
                         break
@@ -3164,7 +3185,7 @@ return 'gql hook';
                 cookies["c_user"] = uid
                 log(f"[+] uid {uid} landed")
                 return uid, "created", cookies
-            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s)")
+            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s) [{', '.join(cookies.keys())}]")
             return "", "otp", cookies
         if not confirm_seen and not on_confirm_page(wd):
             raise RuntimeError(f"signup did not advance (url={url[:80]})")
@@ -3210,7 +3231,7 @@ return 'gql hook';
             uid = cookies["c_user"]
             log(f"[!] no code, saving uid {uid} as unconfirmed")
             return uid, "unconfirmed", cookies
-        log(f"[!] no code, saving pass and {len(cookies)} cookie(s) as unconfirmed")
+        log(f"[!] no code, saving pass and {len(cookies)} cookie(s) as unconfirmed [{', '.join(cookies.keys())}]")
         return "", "unconfirmed", cookies
     except Exception as exc:
         log(f"[!] registration error: {type(exc).__name__}: {exc}")

@@ -2,6 +2,8 @@ package com.chand.numbers;
 
 import android.app.Activity;
 import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.ViewGroup;
@@ -16,9 +18,14 @@ import org.mozilla.geckoview.GeckoSessionSettings;
 import org.mozilla.geckoview.GeckoView;
 import org.mozilla.geckoview.WebExtension;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +64,7 @@ public final class ChandBrowser {
     private static volatile WebExtension.Port controlPort;
     private static volatile CountDownLatch controlLatch = new CountDownLatch(1);
     private static volatile boolean installStarted = false;
+    private static volatile String cookieDbPath = null;
 
     private ChandBrowser() {
     }
@@ -550,6 +558,185 @@ public final class ChandBrowser {
         reset("fb0");
     }
 
+    private static String safeContextId(String contextId) {
+        if (contextId == null) {
+            return null;
+        }
+        if (contextId.isEmpty()) {
+            return "gvctxempty";
+        }
+        StringBuilder out = new StringBuilder("gvctx");
+        for (byte b : contextId.getBytes(StandardCharsets.UTF_8)) {
+            out.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        }
+        return out.toString();
+    }
+
+    private static File findCookieDb(File dir, int depth) {
+        if (dir == null || depth > 7) {
+            return null;
+        }
+        File[] entries;
+        try {
+            entries = dir.listFiles();
+        } catch (Throwable error) {
+            return null;
+        }
+        if (entries == null) {
+            return null;
+        }
+        File best = null;
+        for (File entry : entries) {
+            if (entry == null) {
+                continue;
+            }
+            if (entry.isDirectory()) {
+                File found = findCookieDb(entry, depth + 1);
+                if (found != null && (best == null || found.lastModified() > best.lastModified())) {
+                    best = found;
+                }
+            } else if ("cookies.sqlite".equals(entry.getName())) {
+                if (best == null || entry.lastModified() > best.lastModified()) {
+                    best = entry;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static String cookieDb() {
+        String cached = cookieDbPath;
+        if (cached != null && new File(cached).isFile()) {
+            return cached;
+        }
+        String root = AppBridge.filesDir();
+        if (root == null || root.isEmpty()) {
+            return null;
+        }
+        File found = findCookieDb(new File(root), 0);
+        if (found == null) {
+            return null;
+        }
+        cookieDbPath = found.getAbsolutePath();
+        return cookieDbPath;
+    }
+
+    private static boolean facebookHost(String host) {
+        String clean = String.valueOf(host == null ? "" : host).replaceFirst("^\\.", "").toLowerCase(Locale.ROOT);
+        for (String base : new String[]{"facebook.com", "facebook.net", "messenger.com", "fbcdn.net"}) {
+            if (clean.equals(base) || clean.endsWith("." + base)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * GeckoView keeps session-context cookies (including HttpOnly xs/datr/sb/fr)
+     * in the profile's cookies.sqlite. The WebExtension cookie API can miss them
+     * for partitioned GeckoSession contexts, so read the persisted jar directly
+     * and filter it to this lane's context id.
+     */
+    private static JSONArray profileCookies(String key) {
+        JSONArray out = new JSONArray();
+        String path = cookieDb();
+        if (path == null) {
+            return out;
+        }
+        String marker = "geckoViewUserContextId=" + safeContextId("chand-" + key);
+        SQLiteDatabase db = null;
+        Cursor cursor = null;
+        try {
+            try {
+                db = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READONLY);
+            } catch (Throwable error) {
+                db = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE);
+            }
+            cursor = db.rawQuery(
+                    "SELECT name, value, host, path, originAttributes, expiry, isSecure, isHttpOnly "
+                            + "FROM moz_cookies ORDER BY expiry DESC",
+                    null);
+            int iName = cursor.getColumnIndex("name");
+            int iValue = cursor.getColumnIndex("value");
+            int iHost = cursor.getColumnIndex("host");
+            int iPath = cursor.getColumnIndex("path");
+            int iAttrs = cursor.getColumnIndex("originAttributes");
+            int iExpiry = cursor.getColumnIndex("expiry");
+            int iSecure = cursor.getColumnIndex("isSecure");
+            int iHttp = cursor.getColumnIndex("isHttpOnly");
+            if (iName < 0 || iValue < 0 || iHost < 0 || iAttrs < 0) {
+                return out;
+            }
+            long now = System.currentTimeMillis();
+            JSONArray loose = new JSONArray();
+            while (cursor.moveToNext()) {
+                String attrs = cursor.getString(iAttrs);
+                String hostValue = cursor.getString(iHost);
+                if (!facebookHost(hostValue)) {
+                    continue;
+                }
+                long expiry = iExpiry >= 0 ? cursor.getLong(iExpiry) : 0L;
+                if (expiry > 0 && expiry < now) {
+                    continue;
+                }
+                JSONObject item = new JSONObject();
+                item.put("name", cursor.getString(iName));
+                item.put("value", cursor.getString(iValue));
+                item.put("domain", hostValue);
+                item.put("path", iPath >= 0 ? cursor.getString(iPath) : "/");
+                item.put("secure", iSecure >= 0 && cursor.getInt(iSecure) != 0);
+                item.put("httpOnly", iHttp >= 0 && cursor.getInt(iHttp) != 0);
+                item.put("session", expiry == 0);
+                if (attrs != null && attrs.contains(marker)) {
+                    out.put(item);
+                } else if (attrs == null || attrs.isEmpty()) {
+                    loose.put(item);
+                }
+            }
+            if (out.length() == 0) {
+                for (int i = 0; i < loose.length(); i++) {
+                    out.put(loose.get(i));
+                }
+            }
+        } catch (Throwable error) {
+            // The jar might briefly be checkpointing; the next call retries.
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (db != null) {
+                try {
+                    db.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return out;
+    }
+
+    private static JSONArray cookieArray(Object value) {
+        if (value == null || value == JSONObject.NULL) {
+            return new JSONArray();
+        }
+        if (value instanceof JSONArray) {
+            return (JSONArray) value;
+        }
+        if (value instanceof Collection) {
+            return new JSONArray((Collection<?>) value);
+        }
+        String text = String.valueOf(value).trim();
+        if (text.startsWith("[")) {
+            try {
+                return new JSONArray(text);
+            } catch (Throwable ignored) {
+            }
+        }
+        return new JSONArray();
+    }
+
     public static String cookies(String laneKey) {
         String key = laneKey == null || laneKey.isEmpty() ? "fb0" : laneKey;
         JSONObject payload = new JSONObject();
@@ -557,30 +744,86 @@ public final class ChandBrowser {
             payload.put("lane", key);
         } catch (Exception ignored) {
         }
-        WebExtension.Port pagePort = portForLane(key, 8000);
-        Object value = null;
-        if (pagePort != null) {
+        JSONArray merged = new JSONArray();
+        Set<String> names = new HashSet<>();
+        int pageCount = 0;
+        int controlCount = 0;
+        try {
+            WebExtension.Port pagePort = null;
             try {
-                value = command(pagePort, "cookies", null, payload, 12000, key);
+                pagePort = portForLane(key, 2500);
             } catch (Throwable error) {
-                AppBridge.log("[!] page cookie bridge failed (" + key + "): "
+                AppBridge.log("[!] page cookie bridge unavailable (" + key + "): "
                         + error.getMessage() + "\n");
             }
+            if (pagePort != null) {
+                try {
+                    Object value = command(pagePort, "cookies", null, payload, 8000, key);
+                    JSONArray base = cookieArray(value);
+                    pageCount = base.length();
+                    for (int i = 0; i < base.length(); i++) {
+                        JSONObject item = base.optJSONObject(i);
+                        if (item == null) {
+                            continue;
+                        }
+                        String name = item.optString("name", "");
+                        if (!name.isEmpty()) {
+                            names.add(name);
+                        }
+                        merged.put(item);
+                    }
+                } catch (Throwable error) {
+                    AppBridge.log("[!] page cookie bridge failed (" + key + "): "
+                            + error.getMessage() + "\n");
+                }
+            }
+        } catch (Throwable error) {
+            AppBridge.log("[!] page cookie bridge error (" + key + "): "
+                    + error.getMessage() + "\n");
         }
-        if (value == null || value == JSONObject.NULL) {
-            value = command(controlPort, "cookies", null, payload, 15000, key);
+        try {
+            Object value = command(controlPort, "cookies", null, payload, 10000, key);
+            JSONArray base = cookieArray(value);
+            controlCount = base.length();
+            for (int i = 0; i < base.length(); i++) {
+                JSONObject item = base.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                String name = item.optString("name", "");
+                if (name.isEmpty() || names.contains(name)) {
+                    continue;
+                }
+                names.add(name);
+                merged.put(item);
+            }
+        } catch (Throwable error) {
+            AppBridge.log("[!] control cookie bridge failed (" + key + "): "
+                    + error.getMessage() + "\n");
         }
-        if (value == null || value == JSONObject.NULL) {
-            return "[]";
+        int persistedCount = 0;
+        try {
+            JSONArray persisted = profileCookies(key);
+            persistedCount = persisted.length();
+            for (int i = 0; i < persisted.length(); i++) {
+                JSONObject item = persisted.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                String name = item.optString("name", "");
+                if (name.isEmpty() || names.contains(name)) {
+                    continue;
+                }
+                names.add(name);
+                merged.put(item);
+            }
+        } catch (Throwable error) {
+            AppBridge.log("[!] profile cookie read failed (" + key + "): "
+                    + error.getMessage() + "\n");
         }
-        if (value instanceof JSONArray) {
-            return value.toString();
-        }
-        if (value instanceof Collection) {
-            return new JSONArray((Collection<?>) value).toString();
-        }
-        String text = String.valueOf(value).trim();
-        return text.startsWith("[") ? text : "[]";
+        AppBridge.log("[*] cookies " + key + ": page=" + pageCount + " control=" + controlCount
+                + " sqlite=" + persistedCount + " total=" + merged.length() + "\n");
+        return merged.toString();
     }
 
     public static String cookies() {
