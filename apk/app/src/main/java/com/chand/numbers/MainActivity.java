@@ -1012,20 +1012,27 @@ public class MainActivity extends Activity {
         if (record == null) {
             return;
         }
-        String uid = record.optString("uid", "");
-        if (uid.isEmpty()) {
+        String status = record.optString("status", "").trim();
+        if ("failed".equalsIgnoreCase(status)) {
             return;
         }
+        String uid = record.optString("uid", "").trim();
         String password = record.optString("fb pass",
                 record.optString("ig pass", record.optString("pass", "")));
         String fallbackUrl = uid.isEmpty() ? "" : "https://www.facebook.com/profile.php?id=" + uid;
         String url = record.optString("url", fallbackUrl);
-        uidLine.setText(uid);
-        urlLine.setText(url);
+        String twofa = record.optString("2fa key", record.optString("2fa", ""));
+        if (twofa.trim().isEmpty()) {
+            twofa = "not enrolled";
+        }
+        String code = record.optString("2fa code", "");
+        String cookies = record.optString("cookie", record.optString("cookies", ""));
+        uidLine.setText(uid.isEmpty() ? "not issued yet" : uid);
+        urlLine.setText(url.isEmpty() ? "saved at OTP verification" : url);
         passLine.setText(password);
-        twofaLine.setText(record.optString("2fa key", "not enrolled"));
-        codeLine.setText(record.optString("2fa code", ""));
-        cookieLine.setText(record.optString("cookie", ""));
+        twofaLine.setText(twofa);
+        codeLine.setText(code.isEmpty() ? "-" : code);
+        cookieLine.setText(cookies.isEmpty() ? "-" : cookies);
         xlsxLine.setText(record.optString("xlsx", AppBridge.workbookPath()));
         detailCard.setVisibility(View.VISIBLE);
     }

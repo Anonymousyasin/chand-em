@@ -81,9 +81,107 @@ function cookieUrl(cookie) {
 }
 
 async function cookiesFor(lane, storeId) {
-  const query = storeId ? { storeId: storeId } : {};
-  const cookies = await browser.cookies.getAll(query);
-  return (cookies || []).filter((cookie) => cookieForLane(cookie, lane));
+  const bases = laneDomains(lane);
+  const queries = [];
+  const addQuery = (details) => {
+    queries.push(Object.assign({}, details));
+    if (storeId) {
+      const stored = Object.assign({}, details);
+      stored.storeId = storeId;
+      queries.push(stored);
+    }
+  };
+  // Explicit wildcards make Gecko's cookies.getAll treat the origin attributes
+  // as a pattern. This is what reaches GeckoView session-context cookies
+  // (geckoViewUserContextId) and partitioned Facebook cookies.
+  addQuery({});
+  addQuery({ firstPartyDomain: null, partitionKey: null });
+  for (const base of bases) {
+    addQuery({ domain: base, firstPartyDomain: null, partitionKey: null });
+    addQuery({ domain: "." + base, firstPartyDomain: null, partitionKey: null });
+    addQuery({ url: "https://www." + base + "/", firstPartyDomain: null, partitionKey: null });
+    addQuery({ url: "https://m." + base + "/", firstPartyDomain: null, partitionKey: null });
+  }
+  const seen = new Map();
+  const errors = [];
+  for (const query of queries) {
+    let cookies = [];
+    try {
+      cookies = await browser.cookies.getAll(query);
+    } catch (error) {
+      errors.push(String(error && error.message ? error.message : error));
+      continue;
+    }
+    for (const cookie of cookies || []) {
+      if (!cookie || !cookie.name || !cookieForLane(cookie, lane)) {
+        continue;
+      }
+      const key = cookie.name + "\u0000" + (cookie.domain || "") + "\u0000" + (cookie.path || "/");
+      const old = seen.get(key);
+      if (!old || String(cookie.value || "").length > String(old.value || "").length) {
+        seen.set(key, cookie);
+      }
+    }
+  }
+  const result = Array.from(seen.values());
+  result.sort((a, b) => {
+    const ad = domainMatches(a.domain, "facebook.com") ? 0 : 1;
+    const bd = domainMatches(b.domain, "facebook.com") ? 0 : 1;
+    if (ad !== bd) return ad - bd;
+    const ap = String(a.path || "/") === "/" ? 0 : 1;
+    const bp = String(b.path || "/") === "/" ? 0 : 1;
+    if (ap !== bp) return ap - bp;
+    return String(a.name).localeCompare(String(b.name));
+  });
+  return result;
+}
+
+function cookiePayload(cookies) {
+  return (cookies || []).map((cookie) => ({
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    path: cookie.path,
+    secure: cookie.secure,
+    httpOnly: cookie.httpOnly,
+    session: cookie.session,
+    expirationDate: cookie.expirationDate,
+    storeId: cookie.storeId
+  }));
+}
+
+async function cookieDiagnostics(lane, storeId) {
+  const probes = [
+    { label: "empty", query: {} },
+    { label: "wildcard", query: { firstPartyDomain: null, partitionKey: null } },
+    { label: "facebook.com", query: { domain: "facebook.com", firstPartyDomain: null, partitionKey: null } },
+    { label: "www.facebook.com", query: { url: "https://www.facebook.com/", firstPartyDomain: null, partitionKey: null } }
+  ];
+  const out = [];
+  for (const probe of probes) {
+    const variants = [Object.assign({}, probe.query)];
+    if (storeId) {
+      const stored = Object.assign({}, probe.query);
+      stored.storeId = storeId;
+      variants.push(stored);
+    }
+    for (const query of variants) {
+      try {
+        const list = await browser.cookies.getAll(query);
+        const filtered = (list || []).filter((cookie) => cookieForLane(cookie, lane));
+        out.push({
+          label: probe.label + (query.storeId ? "@" + query.storeId : ""),
+          total: (list || []).length,
+          fb: filtered.length,
+          names: filtered.map((cookie) => cookie.name + "@" + cookie.domain)
+        });
+      } catch (error) {
+        out.push({ label: probe.label + (query.storeId ? "@" + query.storeId : ""),
+          error: String(error && error.message ? error.message : error) });
+      }
+    }
+  }
+  return out;
 }
 
 async function clearLane(lane, storeId) {
@@ -113,21 +211,14 @@ browser.runtime.onMessage.addListener((message, sender) => {
     return undefined;
   }
   const tab = sender && sender.tab;
+  // GeckoView embeds one cookie jar and may omit tab.cookieStoreId; query the
+  // default store instead of rejecting the page-bridge cookie request.
   const storeId = tab && tab.cookieStoreId;
-  if (!storeId) {
-    return Promise.reject(new Error("no cookie store for page"));
-  }
   if (message.chandCookieOp === "cookies") {
-    return cookiesFor("fb", storeId).then((cookies) => cookies.map((cookie) => ({
-      name: cookie.name,
-      value: cookie.value,
-      domain: cookie.domain,
-      path: cookie.path,
-      secure: cookie.secure,
-      httpOnly: cookie.httpOnly,
-      session: cookie.session,
-      expirationDate: cookie.expirationDate
-    })));
+    return cookiesFor("fb", storeId).then(cookiePayload);
+  }
+  if (message.chandCookieOp === "cookieDiag") {
+    return cookieDiagnostics("fb", storeId);
   }
   if (message.chandCookieOp === "clear") {
     return clearLane("fb", storeId);
@@ -145,16 +236,7 @@ async function handleCommand(message) {
     }
     if (op === "cookies") {
       const cookies = await cookiesFor(lane);
-      reply(id, cookies.map((cookie) => ({
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain,
-        path: cookie.path,
-        secure: cookie.secure,
-        httpOnly: cookie.httpOnly,
-        session: cookie.session,
-        expirationDate: cookie.expirationDate
-      })));
+      reply(id, cookiePayload(cookies));
       return;
     }
     if (op === "clear") {
@@ -168,10 +250,12 @@ async function handleCommand(message) {
       } catch (error) {
         tabs = [];
       }
+      const cookieDiag = await cookieDiagnostics(lane);
       reply(id, {
         tabs: tabs.length,
         ids: tabs.map((tab) => tab.id),
-        urls: tabs.map((tab) => tab.url || "")
+        urls: tabs.map((tab) => tab.url || ""),
+        cookies: cookieDiag
       });
       return;
     }
