@@ -26,6 +26,18 @@ login: the code goes to your phone, enter it at the prompt (or set `CHAND_CODE`)
 
 if something is missing it prints the fix command (termux: `pkg install ...`).
 
+## android apk
+
+A standalone APK is built by GitHub Actions (`.github/workflows/android.yml`) with embedded Python, the GeckoView Firefox engine, `chand_numbers.py`, `chand_bypass.py`, the Vexnum feed and the accounts workbook viewer. No Termux or package installs are needed on the device.
+
+- download the latest artifact from the workflow run, or a release APK from a `v*` tag
+- grant **All files access** so files can be read and written under `/sdcard/AUTO_CREATE_CHAND`
+- **Run** tab: pick a numbers file or point at a Vexnum folder containing `config.json` and the authorized Telegram session (default `/sdcard/AUTO_CREATE_CHAND/em`), then start; the live dashboard shows lanes, counts, latest account and log
+- **Manual & 2FA** tab: create one account from a phone number, or generate a 6-digit code from a base32 secret
+- **Records** tab: read `exports/accounts.xlsx`, view stats and check accounts (dead rows can be removed)
+
+Outputs stay in `AUTO_CREATE_CHAND/exports/accounts.xlsx`. Builds are signed with the stable `chand numbers` release key supplied through the repository's `ANDROID_KEYSTORE_*` secrets.
+
 ## auto setup
 
 `./setup.sh` in a checkout, or after a clone — config, `uid_scan` build and the

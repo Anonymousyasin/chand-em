@@ -21,16 +21,26 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import zlib
 from email.header import decode_header
 from xml.sax.saxutils import escape, unescape
 
+# ------------------------------------------------------------------ embedded android engine
+ANDROID_EMBEDDED = False
+_ANDROID = None
+try:
+    import chand_android as _ANDROID
+    ANDROID_EMBEDDED = True
+except Exception:
+    _ANDROID = None
+
 # ------------------------------------------------------------------ paths
 HOME = os.environ.get("HOME", os.path.expanduser("~"))
-FOLDER_PATH = "/sdcard/AUTO_CREATE_CHAND"
-if not os.path.isdir("/sdcard"):
+FOLDER_PATH = os.environ.get("CHAND_HOME") or "/sdcard/AUTO_CREATE_CHAND"
+if not os.path.isdir("/sdcard") and not os.environ.get("CHAND_HOME"):
     FOLDER_PATH = os.path.join(HOME, "AUTO_CREATE_CHAND")
 try:
     os.makedirs(FOLDER_PATH, exist_ok=True)
@@ -51,11 +61,53 @@ CD_LOG = os.path.join(FOLDER_PATH, "cd.log")
 GD_LOG = os.path.join(FOLDER_PATH, "gd.log")
 
 
+def _bin_dirs():
+    dirs, seen = [], set()
+
+    def add(value):
+        if not value:
+            return
+        try:
+            folder = os.path.abspath(os.path.expanduser(str(value)))
+        except Exception:
+            return
+        if folder not in seen and os.path.isdir(folder):
+            seen.add(folder)
+            dirs.append(folder)
+
+    for part in (os.environ.get("PATH") or "").split(os.pathsep):
+        add(part)
+    for var in ("PREFIX", "TERMUX_PREFIX", "TERMUX_PREFIX_DIR"):
+        value = os.environ.get(var)
+        if value:
+            add(os.path.join(value, "bin"))
+    try:
+        add(os.path.join(sys.prefix, "bin"))
+    except Exception:
+        pass
+    for exe in (sys.executable, os.path.realpath(sys.executable)):
+        if exe:
+            add(os.path.dirname(exe))
+    for root in (
+        "/data/data/com.termux/files/usr",
+        "/data/user/0/com.termux/files/usr",
+        "/data/data/ai.antigem/files/usr",
+        "/data/user/0/ai.antigem/files/usr",
+    ):
+        add(os.path.join(root, "bin"))
+    return dirs
+
+
 def _which(*names):
     for name in names:
         found = shutil.which(name)
-        if found:
+        if found and os.access(found, os.X_OK):
             return found
+    for folder in _bin_dirs():
+        for name in names:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
     return ""
 
 
@@ -243,7 +295,7 @@ def load_config():
                 merged["mail"] = "mailtm"
             if merged.get("confirm_mode") not in ("landed", "email"):
                 merged["confirm_mode"] = "landed"
-            if merged.get("engine") not in ("auto", "chrome", "firefox"):
+            if merged.get("engine") not in ("auto", "blood", "chrome", "firefox"):
                 merged["engine"] = "auto"
             return merged
     except (OSError, json.JSONDecodeError):
@@ -286,13 +338,38 @@ def firefox_ready():
                 and os.access(GECKODRIVER_PATH, os.X_OK))
 
 
+def blood_ready():
+    try:
+        import chand_blood
+        return chand_blood.ready()
+    except Exception:
+        return False
+
+
+def engine_ready(engine):
+    if engine == "blood":
+        return blood_ready()
+    if engine == "firefox":
+        return firefox_ready()
+    return chrome_ready()
+
+
 def choose_engine(cfg=None):
+    if ANDROID_EMBEDDED:
+        return "firefox"
     wanted = str((cfg or {}).get("engine") or "auto").lower()
+    if wanted == "blood":
+        if blood_ready():
+            return "blood"
+        return "chrome" if chrome_ready() else ("firefox" if firefox_ready() else "blood")
     if wanted == "firefox":
         return "firefox" if firefox_ready() else "chrome"
     if wanted == "chrome":
         return "chrome" if chrome_ready() else ("firefox" if firefox_ready() else "chrome")
-    # auto: firefox on 32-bit (chromium renderer traps on facebook JS there)
+    # auto: blood first, then legacy engines
+    if blood_ready():
+        return "blood"
+    # firefox on 32-bit (chromium renderer traps on facebook JS there)
     if LOW_SPEC and firefox_ready():
         return "firefox"
     if chrome_ready():
@@ -324,7 +401,7 @@ def session_dead(exc):
 
 
 # ------------------------------------------------------------------ xlsx
-XLSX_HEADER = ("uid", "pass", "2fa key", "cookie")
+XLSX_HEADER = ("uid", "pass", "2fa", "cookies")
 XLSX_SHEET = "xl/worksheets/sheet1.xml"
 
 
@@ -351,8 +428,7 @@ def _xsheet(rows):
         '<cols><col min="1" max="1" width="20" customWidth="1"/>'
         '<col min="2" max="2" width="22" customWidth="1"/>'
         '<col min="3" max="3" width="34" customWidth="1"/>'
-        '<col min="4" max="4" width="10" customWidth="1"/>'
-        '<col min="5" max="5" width="120" customWidth="1"/></cols>'
+        '<col min="4" max="4" width="120" customWidth="1"/></cols>'
         f"<sheetData>{body}</sheetData></worksheet>"
     )
 
@@ -423,12 +499,26 @@ def xlsx_read(path):
 
 def xlsx_append(path, uid, password, cookie_header, twofa_secret=""):
     uid = str(uid or "").strip()
-    if not uid:
-        return False
-    rows = xlsx_read(path) or [list(XLSX_HEADER)]
-    if any(row and str(row[0]).strip() == uid for row in rows[1:]):
-        return False
-    rows.append([uid, str(password or ""), str(twofa_secret or ""), str(cookie_header or "")])
+    password = str(password or "")
+    twofa_secret = str(twofa_secret or "")
+    cookie_header = str(cookie_header or "")
+    rows = xlsx_read(path)
+    header = [str(value).strip().lower() for value in (rows[0] if rows else [])]
+    if not rows:
+        rows = [list(XLSX_HEADER)]
+    elif header[:4] != list(XLSX_HEADER):
+        # Keep every workbook on the single four-column account format.
+        rows[0] = list(XLSX_HEADER)
+        rows[1:] = [list(row[:4]) + [""] * (4 - len(row[:4])) for row in rows[1:]]
+    if uid:
+        if any(row and str(row[0]).strip() == uid for row in rows[1:]):
+            return False
+    elif cookie_header:
+        if any(
+            len(row) >= 4 and str(row[3]) == cookie_header for row in rows[1:]
+        ):
+            return False
+    rows.append([uid, password, twofa_secret, cookie_header])
     xlsx_write(path, rows)
     return True
 
@@ -468,6 +558,155 @@ def xlsx_merge(target, sources, dedupe=True):
         order = list(XLSX_HEADER)
     xlsx_write(target, [order] + [[record.get(column, "") for column in order] for record in merged])
     return {"target": target, "sources": used, "rows": len(merged)}
+
+
+# ------------------------------------------------------------------ page uid/cookies
+UID_JS = r"""
+const out = {};
+const add = (name, value, score) => {
+  const m = String(value || '').trim().match(/^\d{5,20}$/);
+  if (!m) return;
+  let bonus = score;
+  if (/^1000\d{11,}$/.test(m[0])) bonus += 5;
+  out.candidates = out.candidates || [];
+  out.candidates.push({ name: name, uid: m[0], score: bonus });
+};
+const scan = (name, text, score, patterns) => {
+  if (!text) return;
+  for (const pat of patterns) {
+    const m = String(text).match(pat);
+    if (m && m[1]) {
+      add(name, m[1], score);
+      return;
+    }
+  }
+};
+try {
+  const raw = String(document.cookie || '');
+  const m = raw.match(/(?:^|;\s*)c_user=([^;]+)/);
+  if (m) add('cookie', decodeURIComponent(m[1]), 110);
+  out.cookie_uid = m ? decodeURIComponent(m[1]) : '';
+} catch (e) {}
+try {
+  const meta = document.getElementById('__eqmc');
+  const m = String(meta && meta.textContent || '').match(/__user=(\d{5,20})/);
+  if (m) add('meta', m[1], 105);
+} catch (e) {}
+try {
+  const stored = sessionStorage.getItem('__chand_uid') || '';
+  const m = stored.match(/(\d{5,20})/);
+  if (m) add('session', m[1], 115);
+} catch (e) {}
+try {
+  const direct = String(window.__chandUid || '');
+  const m = direct.match(/(\d{5,20})/);
+  if (m) add('window', m[1], 118);
+} catch (e) {}
+try {
+  const keys = ['__user', 'user_id', 'userid', 'uid', 'actor_id', 'fbid',
+    'profile_id', 'account_id', 'viewer_id'];
+  const fields = document.querySelectorAll('input[name], meta[name], meta[property]');
+  for (const el of fields) {
+    const key = String(el.getAttribute('name') || el.getAttribute('property') || '').toLowerCase();
+    if (keys.indexOf(key) === -1) continue;
+    const value = el.getAttribute('content') || el.value || '';
+    add('field:' + key, value, 108);
+  }
+} catch (e) {}
+const strong = [
+  /"c_user"\s*:\s*"?(\d{5,20})/,
+  /"__user"\s*:\s*"?(\d{5,20})/,
+  /"actor_id"\s*:\s*"?(\d{5,20})/,
+];
+const medium = [
+  /"(?:user_id|userId|userID|USER_ID|profile_id|profileId|account_id|accountId|uid|fbid|facebook_id|viewer_id|viewerId)"\s*:\s*"?(\d{5,20})/,
+  /"user"\s*:\s*\{[^{}]{0,300}?"id"\s*:\s*"?(\d{5,20})/,
+];
+const links = [
+  /profile\.php\?id=(\d{5,20})/,
+  /[?&](?:__user|user_id|userid|uid|account_id|profile_id)=(\d{5,20})/,
+];
+const sources = [];
+try { sources.push(['page', document.documentElement ? document.documentElement.outerHTML : '', 90]); } catch (e) {}
+try { sources.push(['gql', JSON.stringify(window.__gql || []), 100]); } catch (e) {}
+try { sources.push(['net', JSON.stringify(window.__net || []), 100]); } catch (e) {}
+try {
+  const urls = performance.getEntriesByType('resource').map((e) => e.name).join('\n');
+  sources.push(['resources', urls, 60]);
+} catch (e) {}
+try { sources.push(['location', String(location.href || ''), 85]); } catch (e) {}
+try { sources.push(['referrer', String(document.referrer || ''), 70]); } catch (e) {}
+for (const [name, text, score] of sources) {
+  scan(name, text, score + 10, strong);
+  scan(name, text, score, medium);
+  scan(name, text, score - 10, links);
+}
+const seen = new Set();
+const candidates = (out.candidates || []).filter((item) => {
+  if (seen.has(item.uid)) return false;
+  seen.add(item.uid);
+  return true;
+}).sort((a, b) => b.score - a.score);
+out.candidates = candidates.slice(0, 8);
+out.uid = candidates.length ? candidates[0].uid : '';
+out.html_uid = candidates.length && candidates[0].name !== 'cookie'
+  ? candidates[0].uid : '';
+return JSON.stringify(out);
+"""
+
+
+def _page_uid(wd):
+    try:
+        data = json.loads(str(wd.execute(UID_JS) or "{}"))
+    except Exception:
+        data = {}
+    value = str(data.get("uid") or "").strip()
+    if value.isdigit():
+        return value
+    for key in ("cookie_uid", "html_uid", "meta_uid", "session_uid"):
+        value = str(data.get(key) or "").strip()
+        if value.isdigit():
+            return value
+    return ""
+
+
+def collect_cookies(wd):
+    try:
+        jar = wd.cookie_dict()
+    except Exception:
+        jar = {}
+    if not isinstance(jar, dict):
+        jar = {}
+    cookies = {}
+    for name, value in jar.items():
+        if not name or value is None:
+            continue
+        key = str(name)
+        text = str(value)
+        if key not in cookies or (not cookies[key] and text):
+            cookies[key] = text
+    try:
+        raw = str(wd.execute("return document.cookie || '';") or "")
+    except Exception:
+        raw = ""
+    for part in raw.split(";"):
+        name, sep, value = part.strip().partition("=")
+        name = name.strip()
+        if name and sep and name not in cookies:
+            cookies[name] = value.strip()
+        elif name and sep and name in cookies and not cookies[name] and value.strip():
+            cookies[name] = value.strip()
+    # Keep Facebook's session cookies in a stable, familiar order.
+    preferred = ("fr", "wd", "datr", "c_user", "sb", "xs", "dpr", "m_sess",
+                 "presence", "locale", "spin", "sb", "datr")
+    ordered = {}
+    for name in preferred:
+        if name in cookies and name not in ordered:
+            ordered[name] = cookies[name]
+    for name in sorted(cookies):
+        if name not in ordered:
+            ordered[name] = cookies[name]
+    return ordered
 
 
 # ------------------------------------------------------------------ totp
@@ -1158,7 +1397,7 @@ class IMAPMail:
         return ""
 
 # ------------------------------------------------------------------ webdriver
-class WD:
+class _WD:
     KEY = "element-6066-11e4-a52e-4f735466cecf"
 
     def __init__(self, base, engine="chrome"):
@@ -1251,7 +1490,12 @@ class WD:
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-extensions",
+                "--disable-default-apps",
+                "--disable-component-extensions-with-background-pages",
                 "--disable-background-networking",
+                "--disable-logging",
+                "--log-level=3",
+                "--disable-session-crashed-bubble",
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
                 "--blink-settings=imagesEnabled=false",
@@ -1313,6 +1557,7 @@ class WD:
 
     def find(self, selector, timeout=25, using="css selector"):
         end = time.time() + timeout
+        start = time.time()
         last = None
         while time.time() < end:
             try:
@@ -1326,7 +1571,8 @@ class WD:
                 if session_dead(exc):
                     raise RuntimeError(f"browser session died: {str(exc)[:140]}") from exc
                 last = exc
-            time.sleep(0.2)
+            waited = time.time() - start
+            time.sleep(0.07 if waited < 0.8 else (0.16 if waited < 3 else 0.3))
         return None
 
     def _act(self, selector, action, using="css selector", tries=8, timeout=10):
@@ -1519,6 +1765,238 @@ class WD:
         except Exception:
             pass
 
+
+ANDROID_JS_HELPERS = r"""
+function __chandQuery(u, s) {
+  if (u === 'xpath') {
+    const r = document.evaluate(s, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    const a = [];
+    for (let i = 0; i < r.snapshotLength; i++) a.push(r.snapshotItem(i));
+    return a;
+  }
+  return Array.prototype.slice.call(document.querySelectorAll(s));
+}
+function __chandAt(u, s, i) {
+  const a = __chandQuery(u, s);
+  const el = a[i];
+  if (!el) throw new Error('stale element reference');
+  return el;
+}
+function __chandVis(e) {
+  return !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+}
+function __chandSet(el, value) {
+  try { el.focus(); } catch (e) {}
+  const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+  const text = String(value);
+  if (desc && desc.set) desc.set.call(el, text); else el.value = text;
+  el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  try { el.dispatchEvent(new FocusEvent('blur', { bubbles: true })); } catch (e) {}
+}
+"""
+
+ANDROID_COUNT_JS = ANDROID_JS_HELPERS + r"""
+return __chandQuery(arguments[0], arguments[1]).length;
+"""
+
+ANDROID_CLICK_JS = ANDROID_JS_HELPERS + r"""
+const el = __chandAt(arguments[0], arguments[1], arguments[2]);
+try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+if (el.disabled) throw new Error('element not interactable');
+el.click();
+return true;
+"""
+
+ANDROID_TEXT_JS = ANDROID_JS_HELPERS + r"""
+const el = __chandAt(arguments[0], arguments[1], arguments[2]);
+return (el.innerText || el.textContent || '').trim();
+"""
+
+ANDROID_ATTR_JS = ANDROID_JS_HELPERS + r"""
+const el = __chandAt(arguments[0], arguments[1], arguments[2]);
+const name = arguments[3];
+if (name === 'value') return el.value == null ? '' : String(el.value);
+const out = el.getAttribute(name);
+return out == null ? null : String(out);
+"""
+
+ANDROID_SEND_JS = ANDROID_JS_HELPERS + r"""
+const el = __chandAt(arguments[0], arguments[1], arguments[2]);
+if (el.disabled || el.readOnly) throw new Error('element not interactable');
+__chandSet(el, arguments[3]);
+return true;
+"""
+
+ANDROID_SHOWN_JS = ANDROID_JS_HELPERS + r"""
+const el = __chandAt(arguments[0], arguments[1], arguments[2]);
+return __chandVis(el);
+"""
+
+ANDROID_PRESS_JS = ANDROID_JS_HELPERS + r"""
+const keys = arguments[0] || [];
+const el = document.activeElement;
+for (const key of keys) {
+  if (key === '\ue007') {
+    if (el) {
+      try { el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })); } catch (e) {}
+      try { el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })); } catch (e) {}
+    }
+    const form = (el && el.form) || document.querySelector('form');
+    if (form && form.requestSubmit) { try { form.requestSubmit(); } catch (e) {} }
+    const btn = Array.prototype.slice.call(document.querySelectorAll('button, [role=button]'))
+      .find((b) => __chandVis(b) && /continue|confirm|next|submit/i.test(b.innerText || ''));
+    if (btn) btn.click();
+  } else if (/^[0-9]$/.test(key) && el && 'value' in el) {
+    const next = String(el.value || '') + key;
+    __chandSet(el, next);
+    try { el.dispatchEvent(new KeyboardEvent('keydown', { key: key, bubbles: true, cancelable: true })); } catch (e) {}
+    try { el.dispatchEvent(new KeyboardEvent('keyup', { key: key, bubbles: true, cancelable: true })); } catch (e) {}
+  } else if (key === '\ue00c' && el) {
+    try { el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true })); } catch (e) {}
+    try { el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true })); } catch (e) {}
+  }
+}
+return true;
+"""
+
+
+class AndroidWD(_WD):
+    """WebDriver-shaped facade over the embedded GeckoView engine."""
+
+    KEY = "element-6066-11e4-a52e-4f735466cecf"
+
+    def __init__(self, base=None, engine="firefox", lane="fb0"):
+        super().__init__("android://embedded", engine)
+        self.session_id = "android"
+        self.engine = "firefox"
+        self.lane = str(lane or "fb0")
+
+    def _s(self, path):
+        return path
+
+    def _handle(self, using, selector, index):
+        raw = json.dumps({"u": using, "s": selector, "i": index}, separators=(",", ":"))
+        return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+    def _decode(self, handle):
+        pad = "=" * ((-len(handle)) % 4)
+        try:
+            data = json.loads(base64.urlsafe_b64decode(handle + pad).decode("utf-8"))
+            return str(data["u"]), str(data["s"]), int(data["i"])
+        except Exception as exc:
+            raise RuntimeError("stale element reference") from exc
+
+    def _js(self, script, args=None, timeout=25):
+        return _ANDROID.exec_js(self.lane, script, json.dumps(args or []), int(timeout * 1000))
+
+    def _js_async(self, script, args=None, timeout=40):
+        return _ANDROID.exec_js(self.lane, script, json.dumps(args or []),
+                                int(timeout * 1000), True)
+
+    def _req(self, method, path, body=None, timeout=90):
+        body = body or {}
+        if not ANDROID_EMBEDDED or _ANDROID is None:
+            raise RuntimeError("embedded engine unavailable")
+
+        if path.endswith("/url"):
+            if method == "POST":
+                _ANDROID.navigate(self.lane, str(body.get("url") or ""))
+                return {"value": None}
+            return {"value": _ANDROID.url(self.lane)}
+
+        if path.endswith("/cookie"):
+            if method == "DELETE":
+                _ANDROID.clear_cookies(self.lane)
+                return {"value": None}
+            return {"value": _ANDROID.cookies(self.lane)}
+
+        if path.endswith("/execute/sync"):
+            script = str(body.get("script") or "")
+            args = body.get("args") or []
+            return {"value": self._js(script, args, timeout=timeout)}
+
+        if path.endswith("/execute/async"):
+            script = str(body.get("script") or "")
+            args = body.get("args") or []
+            return {"value": self._js_async(script, args, timeout=timeout)}
+
+        if path.endswith("/actions"):
+            keys = []
+            for group in (body.get("actions") or []):
+                for action in (group.get("actions") or []):
+                    if action.get("type") == "keyDown":
+                        keys.append(str(action.get("value") or ""))
+            return {"value": self._js(ANDROID_PRESS_JS, [keys], timeout=timeout)}
+
+        if path.endswith("/element"):
+            using = str(body.get("using") or "css selector")
+            selector = str(body.get("value") or "")
+            count = int(self._js(ANDROID_COUNT_JS, [using, selector], timeout=timeout) or 0)
+            if count < 1:
+                return {"value": {}}
+            return {"value": {self.KEY: self._handle(using, selector, 0)}}
+
+        if path.endswith("/elements"):
+            using = str(body.get("using") or "css selector")
+            selector = str(body.get("value") or "")
+            count = int(self._js(ANDROID_COUNT_JS, [using, selector], timeout=timeout) or 0)
+            return {"value": [{self.KEY: self._handle(using, selector, index)}
+                              for index in range(min(count, 400))]}
+
+        match = re.search(r"/element/([^/]+)/(.+)$", path)
+        if match:
+            using, selector, index = self._decode(urllib.parse.unquote(match.group(1)))
+            action = match.group(2)
+            if action == "click":
+                return {"value": self._js(ANDROID_CLICK_JS, [using, selector, index], timeout=timeout)}
+            if action == "text":
+                return {"value": self._js(ANDROID_TEXT_JS, [using, selector, index], timeout=timeout)}
+            if action.startswith("attribute/"):
+                name = urllib.parse.unquote(action.split("/", 1)[1])
+                return {"value": self._js(ANDROID_ATTR_JS, [using, selector, index, name], timeout=timeout)}
+            if action == "displayed":
+                return {"value": bool(self._js(ANDROID_SHOWN_JS, [using, selector, index], timeout=timeout))}
+            if action == "value":
+                text = str(body.get("text") or "")
+                return {"value": self._js(ANDROID_SEND_JS, [using, selector, index, text], timeout=timeout)}
+            raise RuntimeError(f"unsupported element action: {action}")
+
+        if path.endswith("/screenshot"):
+            return {"value": ""}
+
+        if method == "DELETE":
+            return {"value": None}
+
+        raise RuntimeError(f"unsupported embedded command: {method} {path}")
+
+    def new_session(self, profile=None, cache=None):
+        _ANDROID.reset(self.lane)
+        self.session_id = "android"
+        return self.session_id
+
+    def alive(self):
+        try:
+            return bool(_ANDROID.alive(self.lane))
+        except Exception:
+            return False
+
+    def screenshot(self, path):
+        return False
+
+    def quit(self):
+        pass
+
+
+def WD(base=None, engine="chrome", lane="fb0"):
+    if ANDROID_EMBEDDED:
+        return AndroidWD(base, engine, lane)
+    if engine == "blood":
+        import chand_blood
+        return chand_blood.WD(base, engine, lane)
+    return _WD(base, engine)
+
 # ------------------------------------------------------------------ driver
 def clean_profile_locks():
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"):
@@ -1558,10 +2036,14 @@ def start_chromedriver():
     holder.bind(("127.0.0.1", 0))
     port = holder.getsockname()[1]
     holder.close()
-    handle = open(CD_LOG, "a")
+    debug_log = bool(os.environ.get("CHAND_DEBUG_LOG", "").strip())
+    log_path = CD_LOG if debug_log else os.devnull
+    handle = open(log_path, "a")
+    driver_args = [CHROMEDRIVER_PATH, f"--port={port}", "--log-path=/dev/null"]
+    driver_args.append("--verbose" if debug_log else "--silent")
     try:
         proc = subprocess.Popen(
-            [CHROMEDRIVER_PATH, f"--port={port}", "--verbose"],
+            driver_args,
             stdout=handle, stderr=handle,
             start_new_session=True,
         )
@@ -1587,10 +2069,12 @@ def start_geckodriver():
     holder.bind(("127.0.0.1", 0))
     port = holder.getsockname()[1]
     holder.close()
-    handle = open(GD_LOG, "a")
+    debug_log = bool(os.environ.get("CHAND_DEBUG_LOG", "").strip())
+    handle = open(GD_LOG if debug_log else os.devnull, "a")
+    driver_args = [GECKODRIVER_PATH, "--port", str(port), "--log", "debug" if debug_log else "fatal"]
     try:
         proc = subprocess.Popen(
-            [GECKODRIVER_PATH, "--port", str(port)],
+            driver_args,
             stdout=handle, stderr=handle,
             start_new_session=True,
         )
@@ -1612,8 +2096,33 @@ def start_geckodriver():
 
 
 def start_driver(engine):
+    if ANDROID_EMBEDDED:
+        return None, "android", None
+    if engine == "blood":
+        import chand_blood
+        try:
+            server = chand_blood.ensure_server()
+        except Exception as exc:
+            raise RuntimeError(f"blood browser unavailable: {exc}") from exc
+        return None, server["base"], None
     if engine == "firefox":
+        if not FIREFOX_BIN or not os.access(FIREFOX_BIN, os.X_OK):
+            raise RuntimeError(
+                "firefox not found; install it (pkg install firefox) or set FIREFOX_BIN"
+            )
+        if not GECKODRIVER_PATH or not os.access(GECKODRIVER_PATH, os.X_OK):
+            raise RuntimeError(
+                "geckodriver not found; install it (pkg install geckodriver) or set GECKODRIVER_PATH"
+            )
         return start_geckodriver()
+    if not CHROME_BIN or not os.access(CHROME_BIN, os.X_OK):
+        raise RuntimeError(
+            "chromium not found; install it (pkg install chromium) or set CHROME_BIN"
+        )
+    if not CHROMEDRIVER_PATH or not os.access(CHROMEDRIVER_PATH, os.X_OK):
+        raise RuntimeError(
+            "chromedriver not found; install it (pkg install chromedriver) or set CHROMEDRIVER_PATH"
+        )
     return start_chromedriver()
 
 # ------------------------------------------------------------------ registration
@@ -1674,99 +2183,6 @@ const email = document.querySelector('input[autocomplete="email"]');
 return { fields: results, email: email ? email.value : '' };
 """
 
-COMBO_READ_JS = r"""
-const bad = ['Day', 'Month', 'Year', 'Select your gender', 'Select day', 'Select month', 'Select year'];
-const read = (label) => {
-  const el = document.querySelector('[aria-label="' + label + '"]');
-  if (!el) return '?';
-  const lines = (el.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean);
-  const vals = lines.filter((l) => !bad.includes(l) && !l.startsWith('Select your date'));
-  return vals.length ? vals[vals.length - 1] : '?';
-};
-return ['Select day', 'Select month', 'Select year', 'Gender'].map(read).join('/');
-"""
-
-
-PICK_OPTION_JS = r"""
-const want = (arguments[0] || '').trim();
-const vis = (e) => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
-const all = [...document.querySelectorAll('[role=option]')];
-const el = all.find((o) => (o.innerText || '').trim() === want);
-if (!el) return false;
-if (!vis(el)) { try { el.scrollIntoView({ block: 'nearest' }); } catch (e) {} }
-if (!vis(el)) return false;
-el.click();
-return true;
-"""
-
-COMBO_FILL_JS = r"""
-const done = arguments[arguments.length - 1];
-const payload = arguments[0] || {};
-const vis = (e) => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
-const fire = (el) => {
-  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-    const C = type.startsWith('pointer') ? PointerEvent : MouseEvent;
-    el.dispatchEvent(new C(type, { bubbles: true, cancelable: true, view: window, button: 0 }));
-  }
-};
-const scroller = (el) => {
-  let node = el;
-  while (node && node !== document.body) {
-    if (node.scrollHeight > node.clientHeight + 40) return node;
-    node = node.parentElement;
-  }
-  return null;
-};
-const pick = (label, want, budget) => new Promise((resolve) => {
-  const t0 = Date.now();
-  let openedAt = 0;
-  let opens = 0;
-  let lastScroll = 0;
-  const attempt = () => {
-    const combo = document.querySelector('[aria-label="' + label + '"]');
-    if (!combo) {
-      if (Date.now() - t0 > 3000) return resolve(false);
-      return setTimeout(attempt, 100);
-    }
-    const nvis = [...document.querySelectorAll('[role=option]')].filter(vis).length;
-    const expanded = combo.getAttribute('aria-expanded') === 'true';
-    if (!openedAt || (!expanded && nvis === 0 && Date.now() - openedAt > 700 && opens < 3)) {
-      openedAt = Date.now();
-      opens += 1;
-      fire(combo);
-    }
-    const all = [...document.querySelectorAll('[role=option]')];
-    let el = all.find((o) => (o.innerText || '').trim() === String(want));
-    if (el) {
-      if (!vis(el)) { try { el.scrollIntoView({ block: 'nearest' }); } catch (e) {} }
-      if (vis(el)) { fire(el); return resolve(true); }
-    }
-    const anchor = all.find(vis) || document.querySelector('[role=listbox]');
-    const box = anchor ? scroller(anchor) : null;
-    if (box && Date.now() - lastScroll > 250) {
-      lastScroll = Date.now();
-      box.scrollTop += Math.max(120, box.clientHeight * 0.8);
-      if (box.scrollTop + box.clientHeight >= box.scrollHeight - 2) box.scrollTop = 0;
-    }
-    if (Date.now() - t0 > budget) {
-      const leftover = document.querySelector('[aria-label="' + label + '"]');
-      if (leftover) fire(leftover);
-      return resolve(false);
-    }
-    setTimeout(attempt, 100);
-  };
-  setTimeout(attempt, 100);
-});
-(async () => {
-  const results = {};
-  results.day = await pick('Select day', payload.day, 2500);
-  results.month = await pick('Select month', payload.month, 2500);
-  results.year = await pick('Select year', payload.year, 6000);
-  results.gender = await pick('Gender', payload.gender, 2500);
-  done(results);
-})();
-"""
-
 STEALTH_JS = r"""
 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
 window.chrome = window.chrome || {};
@@ -1803,28 +2219,574 @@ return true;
 """
 
 
-def select_combo(wd, label, value):
-    wd.click(f'[aria-label="{label}"]', timeout=12)
-    deadline = time.time() + 2.5
-    while time.time() < deadline:
-        try:
-            if wd.execute(PICK_OPTION_JS, [str(value)]):
-                time.sleep(0.1)
-                return str(value)
-        except Exception:
-            pass
-        time.sleep(0.2)
-    log(f"[!] option {value!r} not found for {label}")
-    return ""
-
-
-def _combo_value(raw):
-    lines = [line.strip() for line in (raw or "").splitlines() if line.strip()]
-    return lines[-1] if lines else "?"
-
-
 MONTHS = ["January", "February", "March", "April", "May", "June",
           "July", "August", "September", "October", "November", "December"]
+
+COMBO_LABELS = {
+    "day": ("Select day", "Day", "Birthday day"),
+    "month": ("Select month", "Month", "Birthday month"),
+    "year": ("Select year", "Year", "Birthday year"),
+    "gender": ("Gender", "Select your gender"),
+}
+
+COMBO_READ_JS = r"""
+const specs = {
+  day: ['Select day', 'Day', 'Birthday day'],
+  month: ['Select month', 'Month', 'Birthday month'],
+  year: ['Select year', 'Year', 'Birthday year'],
+  gender: ['Gender', 'Select your gender'],
+};
+const bad = new Set([
+  'day', 'month', 'year', 'gender', 'date of birth', 'birthday',
+  'select day', 'select month', 'select year', 'select your gender',
+  'select your date of birth', 'select your gender.',
+]);
+const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const strip = (raw) => {
+  const lines = String(raw || '').split('\n').map(norm).filter(Boolean);
+  const out = [];
+  for (let line of lines) {
+    let low = line.toLowerCase();
+    if (bad.has(low) || low.startsWith('select ')) continue;
+    for (const label of ['Select day', 'Select month', 'Select year', 'Day', 'Month', 'Year', 'Gender', 'Select your gender']) {
+      const lowLabel = label.toLowerCase();
+      if (low.startsWith(lowLabel + ' ')) {
+        const rest = line.slice(label.length).trim();
+        if (rest) { line = rest; low = rest.toLowerCase(); }
+      }
+    }
+    if (!line || bad.has(low) || low.startsWith('select ')) continue;
+    out.push(line);
+  }
+  return out.length ? out[out.length - 1] : '?';
+};
+const read = (labels) => {
+  for (const label of labels) {
+    const el = document.querySelector('[aria-label="' + label + '"]');
+    if (!el) continue;
+    if (el.tagName === 'SELECT') {
+      const opt = el.options[el.selectedIndex];
+      const text = opt ? norm(opt.textContent) : '';
+      return text && !bad.has(text.toLowerCase()) ? text : '?';
+    }
+    const value = strip(el.innerText || el.textContent || '');
+    if (value !== '?') return value;
+  }
+  return '?';
+};
+const nativeDate = () => {
+  const el = document.querySelector('input[autocomplete="bday"], input[name="birthday"], input[type="date"]');
+  if (!el || !(el.offsetWidth || el.offsetHeight || el.getClientRects().length)) return null;
+  const raw = String(el.value || '').trim();
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const months = ['January', 'February', 'March', 'April', 'May', 'June',
+                  'July', 'August', 'September', 'October', 'November', 'December'];
+  const idx = parseInt(m[2], 10) - 1;
+  if (idx < 0 || idx > 11) return null;
+  return [String(parseInt(m[3], 10)), months[idx], m[1]];
+};
+let d = read(specs.day);
+let mo = read(specs.month);
+let y = read(specs.year);
+if (d === '?' || mo === '?' || y === '?') {
+  const nd = nativeDate();
+  if (nd) {
+    if (d === '?') d = nd[0];
+    if (mo === '?') mo = nd[1];
+    if (y === '?') y = nd[2];
+  }
+}
+const g = read(specs.gender);
+return [d, mo, y, g].join('/');
+"""
+
+DOB_WAIT_JS = r"""
+const done = arguments[arguments.length - 1];
+const budget = Number(arguments[0] || 2200);
+const grace = Number(arguments[1] || 1100);
+const t0 = Date.now();
+const vis = (e) => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+const combos = () => {
+  for (const label of ['Select day', 'Select month', 'Select year', 'Gender']) {
+    const el = document.querySelector('[aria-label="' + label + '"]');
+    if (!el || !vis(el)) return false;
+  }
+  return true;
+};
+const dateInput = () => {
+  const el = document.querySelector('input[autocomplete="bday"], input[name="birthday"], input[type="date"]');
+  return el && vis(el) ? el : null;
+};
+const tick = () => {
+  if (combos()) return done('combos');
+  if (dateInput() && Date.now() - t0 >= grace) return done('date');
+  if (Date.now() - t0 > budget) return done('none');
+  setTimeout(tick, 20);
+};
+tick();
+"""
+
+NATIVE_DATE_JS = r"""
+const value = String(arguments[0] || '');
+const el = document.querySelector('input[autocomplete="bday"], input[name="birthday"], input[type="date"]');
+if (!el) return '';
+try { el.focus(); } catch (e) {}
+const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+if (desc && desc.set) desc.set.call(el, value); else el.value = value;
+try {
+  el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+} catch (e) {
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+el.dispatchEvent(new Event('change', { bubbles: true }));
+try { el.dispatchEvent(new FocusEvent('blur', { bubbles: true })); } catch (e) {}
+return String(el.value || '');
+"""
+
+COMBO_NATIVE_JS = r"""
+const labels = arguments[0] || [];
+const aliases = (arguments[1] || []).map((s) => String(s).replace(/\s+/g, ' ').trim().toLowerCase());
+const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+for (const label of labels) {
+  const el = document.querySelector('[aria-label="' + label + '"]');
+  if (!el || el.tagName !== 'SELECT') continue;
+  const hit = Array.from(el.options).find((o) =>
+    aliases.includes(norm(o.textContent)) || aliases.includes(norm(o.value)));
+  if (!hit) continue;
+  const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+  if (desc && desc.set) desc.set.call(el, hit.value); else el.value = hit.value;
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  return true;
+}
+return false;
+"""
+
+COMBO_PICK_JS = r"""
+const args = Array.prototype.slice.call(arguments);
+const done = args.pop();
+const labels = (args[0] || [])
+  .map((s) => String(s).replace(/\s+/g, ' ').trim().toLowerCase())
+  .filter(Boolean);
+const aliases = (args[1] || [])
+  .map((s) => String(s).replace(/\s+/g, ' ').trim().toLowerCase())
+  .filter(Boolean);
+const budget = Math.max(1800, Number(args[2] || 3500));
+const t0 = Date.now();
+const softDeadline = t0 + budget;
+const grace = 1200;
+const vis = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const low = (s) => norm(s).toLowerCase();
+const labelSet = new Set(labels);
+const badLabels = new Set(labels.concat([
+  'day', 'month', 'year', 'gender', 'date of birth', 'birthday',
+  'select day', 'select month', 'select year', 'select your gender',
+]));
+const isOwnLabel = (t) => {
+  const l = low(t);
+  return badLabels.has(l) || l.startsWith('select ');
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const findCombo = () => {
+  const all = Array.from(document.querySelectorAll('[aria-label], select'));
+  let cands = all.filter((el) => {
+    if (el.getAttribute('role') === 'listbox') return false;
+    if (!labelSet.has(low(el.getAttribute('aria-label')))) return false;
+    return vis(el);
+  });
+  if (!cands.length) {
+    cands = all.filter((el) => el.getAttribute('role') !== 'listbox' &&
+      labelSet.has(low(el.getAttribute('aria-label'))));
+  }
+  cands.sort((a, b) => {
+    const score = (e) => (e.tagName === 'SELECT' ? 3 : 0) +
+      (e.getAttribute('role') === 'combobox' ? 2 : 0) +
+      (e.getAttribute('aria-haspopup') ? 1 : 0);
+    return score(b) - score(a);
+  });
+  return cands[0] || null;
+};
+const displayValue = (combo) => {
+  if (!combo) return '';
+  if (combo.tagName === 'SELECT') {
+    const opt = combo.options[combo.selectedIndex];
+    const text = opt ? norm(opt.textContent) : '';
+    return text && !isOwnLabel(text) ? text : '';
+  }
+  const raw = combo.innerText || combo.textContent || '';
+  const lines = String(raw).split('\n').map(norm).filter(Boolean);
+  let value = '';
+  for (const line of lines) {
+    if (isOwnLabel(line)) continue;
+    value = line;
+  }
+  return value;
+};
+const aliasMatch = (text) => aliases.includes(low(text));
+const fire = (el) => {
+  try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+  try { el.focus && el.focus(); } catch (e) {}
+  const types = ['pointerover', 'pointerenter', 'pointerdown', 'mousedown',
+                 'pointerup', 'mouseup', 'click'];
+  for (const type of types) {
+    let ev;
+    try {
+      if (type.startsWith('pointer')) {
+        ev = new PointerEvent(type, {
+          bubbles: type !== 'pointerenter', cancelable: true, view: window,
+          button: 0, buttons: type === 'pointerdown' ? 1 : 0,
+          pointerId: 1, pointerType: 'mouse', isPrimary: true,
+        });
+      } else {
+        ev = new MouseEvent(type, {
+          bubbles: true, cancelable: true, view: window,
+          button: 0, buttons: type === 'mousedown' ? 1 : 0,
+        });
+      }
+      el.dispatchEvent(ev);
+    } catch (e) {}
+  }
+};
+const optionsAll = () => Array.from(document.querySelectorAll('[role=option], option'));
+const hiddenLb = (o) => {
+  const lb = o && o.closest ? o.closest('[role=listbox]') : null;
+  return !!(lb && lb.getAttribute('aria-hidden') === 'true');
+};
+const visibleOptions = () => optionsAll().filter((o) => vis(o) && !hiddenLb(o));
+const optionMatches = (o) => {
+  const txt = low(o.textContent);
+  if (aliases.includes(txt)) return true;
+  const al = low(o.getAttribute('aria-label'));
+  if (al && aliases.includes(al)) return true;
+  const ti = low(o.getAttribute('title'));
+  return !!(ti && aliases.includes(ti));
+};
+const findMatching = () => {
+  const matched = optionsAll().filter(optionMatches);
+  if (!matched.length) return null;
+  const visible = matched.filter((o) => vis(o) && !hiddenLb(o));
+  if (visible.length) return visible[0];
+  const allowed = matched.filter((o) => !hiddenLb(o));
+  return allowed[0] || null;
+};
+const scrollBoxes = (opt) => {
+  const seen = new Set();
+  const boxes = [];
+  const add = (node) => {
+    if (!node || seen.has(node) || node === document.body || node === document.documentElement) return;
+    if (node.scrollHeight > node.clientHeight + 4) { seen.add(node); boxes.push(node); }
+  };
+  let node = opt ? opt.parentElement : null;
+  let hops = 0;
+  while (node && node !== document.body && hops < 8) { add(node); node = node.parentElement; hops += 1; }
+  const lb = opt && opt.closest ? opt.closest('[role=listbox]') : null;
+  if (lb) {
+    add(lb);
+    for (const child of Array.from(lb.querySelectorAll('*'))) {
+      if (child.scrollHeight > child.clientHeight + 4) add(child);
+    }
+  }
+  return boxes;
+};
+const bringIntoView = (opt) => {
+  try { opt.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+  for (const box of scrollBoxes(opt)) {
+    try {
+      const hr = opt.getBoundingClientRect();
+      const br = box.getBoundingClientRect();
+      if (!hr.height && !hr.width) continue;
+      const target = box.scrollTop + (hr.top - br.top) - (box.clientHeight - hr.height) / 2;
+      box.scrollTop = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, target));
+    } catch (e) {}
+  }
+};
+(async () => {
+  try {
+    let combo = null;
+    const findEnd = Math.min(softDeadline, t0 + 1800);
+    while (true) {
+      combo = findCombo();
+      if (combo) break;
+      if (Date.now() >= findEnd) return done('');
+      await sleep(45);
+    }
+    if (combo.tagName === 'SELECT') {
+      const hit = Array.from(combo.options).find((o) =>
+        aliasMatch(o.textContent) || aliasMatch(o.value));
+      if (!hit) return done('');
+      try {
+        const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+        if (desc && desc.set) desc.set.call(combo, hit.value); else combo.value = hit.value;
+      } catch (e) { combo.value = hit.value; }
+      combo.dispatchEvent(new Event('input', { bubbles: true }));
+      combo.dispatchEvent(new Event('change', { bubbles: true }));
+      return done(norm(hit.textContent));
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      combo = findCombo() || combo;
+      let shown = displayValue(combo);
+      if (aliasMatch(shown)) return done(shown);
+      if (Date.now() > softDeadline + grace) break;
+      const expanded = combo.getAttribute('aria-expanded') === 'true' || visibleOptions().length > 0;
+      if (!expanded) {
+        fire(combo);
+        const waitUntil = Date.now() + 900;
+        let opened = false;
+        while (Date.now() < waitUntil) {
+          await sleep(45);
+          combo = findCombo() || combo;
+          shown = displayValue(combo);
+          if (aliasMatch(shown)) return done(shown);
+          if (combo.getAttribute('aria-expanded') === 'true' || visibleOptions().length > 0) {
+            opened = true;
+            break;
+          }
+        }
+        if (!opened) continue;
+      }
+      let clicks = 0;
+      let lastScroll = 0;
+      let wrapped = false;
+      const searchEnd = Math.min(Date.now() + 3200, softDeadline + grace);
+      while (Date.now() < searchEnd) {
+        combo = findCombo() || combo;
+        shown = displayValue(combo);
+        if (aliasMatch(shown)) return done(shown);
+        const openOpts = visibleOptions();
+        const isOpen = combo.getAttribute('aria-expanded') === 'true' || openOpts.length > 0;
+        if (!isOpen) {
+          if (clicks > 0) break;
+          if (Date.now() - t0 > 350) break;
+        }
+        const hit = findMatching();
+        if (hit && vis(hit) && !hiddenLb(hit)) {
+          bringIntoView(hit);
+          const text = norm(hit.textContent);
+          fire(hit);
+          clicks += 1;
+          const checkEnd = Date.now() + 650;
+          while (Date.now() < checkEnd) {
+            await sleep(45);
+            const c2 = findCombo() || combo;
+            const v2 = displayValue(c2);
+            if (aliasMatch(v2)) return done(v2);
+            const stillOpen = c2.getAttribute('aria-expanded') === 'true' || visibleOptions().length > 0;
+            if (!stillOpen) break;
+          }
+          const c3 = findCombo() || combo;
+          const v3 = displayValue(c3);
+          if (aliasMatch(v3)) return done(v3);
+          if (c3.getAttribute('aria-expanded') !== 'true' && visibleOptions().length === 0) break;
+          if (clicks >= 2) break;
+          continue;
+        }
+        if (openOpts.length && Date.now() - lastScroll >= 60) {
+          lastScroll = Date.now();
+          const boxes = scrollBoxes(openOpts[0]);
+          for (const box of boxes) {
+            const max = box.scrollHeight - box.clientHeight;
+            if (max <= 0) continue;
+            if (box.scrollTop >= max - 2) {
+              if (!wrapped) { box.scrollTop = 0; wrapped = true; }
+            } else {
+              box.scrollTop = Math.min(max, box.scrollTop + Math.max(140, Math.floor(box.clientHeight * 0.8)));
+            }
+          }
+        } else if (hit) {
+          bringIntoView(hit);
+        }
+        await sleep(50);
+      }
+      if (Date.now() > softDeadline + grace) break;
+    }
+    const finalCombo = findCombo();
+    const finalValue = displayValue(finalCombo);
+    return done(aliasMatch(finalValue) ? finalValue : '');
+  } catch (e) {
+    return done('');
+  }
+})();
+"""
+
+DOB_DEBUG_JS = r"""
+const vis = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const look = /^(select (day|month|year|your gender)|day|month|year|gender)$/i;
+const combos = [];
+const seen = new Set();
+for (const el of document.querySelectorAll('[aria-label], select')) {
+  const lab = norm(el.getAttribute('aria-label'));
+  if (!look.test(lab) || seen.has(el)) continue;
+  seen.add(el);
+  combos.push({
+    label: lab,
+    tag: el.tagName,
+    role: el.getAttribute('role'),
+    expanded: el.getAttribute('aria-expanded'),
+    vis: vis(el),
+    text: norm(el.innerText || el.value || '').slice(0, 40),
+  });
+  if (combos.length >= 8) break;
+}
+const opts = Array.from(document.querySelectorAll('[role=option]'));
+const openOpts = opts.filter((o) => vis(o));
+const dateEl = document.querySelector('input[autocomplete="bday"], input[name="birthday"], input[type="date"]');
+return JSON.stringify({
+  url: location.href.slice(0, 100),
+  combos: combos,
+  options: opts.length,
+  openOptions: openOpts.length,
+  sample: openOpts.slice(0, 12).map((o) => norm(o.textContent)),
+  date: dateEl ? String(dateEl.value || '') : '',
+});
+"""
+
+
+OPTION_PICK_JS = r"""
+const args = Array.prototype.slice.call(arguments);
+const done = args.pop();
+const aliases = (args[0] || [])
+  .map((s) => String(s).replace(/\s+/g, ' ').trim().toLowerCase())
+  .filter(Boolean);
+const budget = Number(args[1] || 1600);
+const vis = (e) => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const low = (s) => norm(s).toLowerCase();
+const matches = (el) => {
+  const texts = [el.innerText, el.textContent, el.getAttribute('aria-label'), el.getAttribute('title')];
+  return texts.some((t) => aliases.includes(low(t)));
+};
+const t0 = Date.now();
+let lastScroll = 0;
+let wrapped = false;
+const tick = () => {
+  const opts = Array.from(document.querySelectorAll('[role=option]'));
+  let direct = null;
+  for (const o of opts) {
+    const txt = low(o.textContent);
+    if (!aliases.includes(txt)) continue;
+    if (!direct) direct = o;
+    if (vis(o)) { direct = o; break; }
+  }
+  if (direct) {
+    try { direct.click(); } catch (e) {}
+    return done(norm(direct.textContent));
+  }
+  const visible = opts.filter(vis);
+  if (visible.length && Date.now() - lastScroll > 30) {
+    const seen = new Set();
+    const boxes = [];
+    const add = (node) => {
+      if (!node || seen.has(node) || node === document.body || node === document.documentElement) return;
+      if (node.scrollHeight > node.clientHeight + 8) { seen.add(node); boxes.push(node); }
+    };
+    const box = document.querySelector('[role=listbox]');
+    if (box) add(box);
+    let node = visible[0].parentElement;
+    let hops = 0;
+    while (node && node !== document.body && hops < 6) { add(node); node = node.parentElement; hops += 1; }
+    for (const scrollBox of boxes) {
+      const max = scrollBox.scrollHeight - scrollBox.clientHeight;
+      if (max <= 0) continue;
+      if (scrollBox.scrollTop >= max - 2) {
+        if (!wrapped) { scrollBox.scrollTop = 0; wrapped = true; }
+      } else {
+        scrollBox.scrollTop = Math.min(max, scrollBox.scrollTop + Math.max(180, Math.floor(scrollBox.clientHeight * 1.2)));
+      }
+    }
+    lastScroll = Date.now();
+  }
+  if (Date.now() - t0 > budget) return done('');
+  setTimeout(tick, 15);
+};
+tick();
+"""
+
+
+def _combo_norm(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def _combo_aliases(key, value):
+    name = str(value)
+    if key == "month" and len(name) >= 3:
+        base = name[:3].lower()
+        out = [name, name[:3]]
+        if base == "sep":
+            out.extend(["sept", "sept.", "sep."])
+        return list(dict.fromkeys(out))
+    if key == "day":
+        out = [name]
+        if name.isdigit():
+            out.append(name.zfill(2))
+        return out
+    return [name]
+
+
+def _combo_value_ok(key, actual, wanted):
+    a = _combo_norm(actual)
+    w = _combo_norm(wanted)
+    if not a or a == "?" or a.startswith("select ") or a in (
+            "day", "month", "year", "gender", "date of birth", "birthday"):
+        return False
+    if key == "month":
+        return a == w or (len(a) >= 3 and len(w) >= 3 and a[:3] == w[:3])
+    if key == "day":
+        return a.lstrip("0") == w.lstrip("0")
+    return a == w
+
+
+def _combo_click_fallback(wd, labels):
+    for label in labels:
+        try:
+            combo_id = wd.find(f'[aria-label="{label}"]', timeout=0.9)
+        except Exception:
+            combo_id = None
+        if combo_id:
+            try:
+                wd._req("POST", wd._s(f"/element/{combo_id}/click"), {}, timeout=15)
+                return True
+            except Exception:
+                return False
+    return False
+
+
+def _select_combo(wd, key, value):
+    labels = COMBO_LABELS[key]
+    aliases = _combo_aliases(key, value)
+    budget = 6000 if key == "year" else 4500
+    timeout = max(7.5, budget / 1000.0 + 5.0)
+    try:
+        picked = wd.execute_async(
+            COMBO_PICK_JS, [list(labels), aliases, budget],
+            timeout=timeout,
+        )
+    except Exception:
+        picked = ""
+    return bool(picked and _combo_value_ok(key, picked, value))
+
+
+def _combo_parts(text):
+    return [part.strip() for part in str(text or "").split("/")]
+
+
+def _combo_ready(parts):
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        low = part.strip().lower()
+        if not low or low == "?" or low in ("day", "month", "year") or low.startswith("select"):
+            return False
+    return True
+
+
+def select_combo(wd, label, value):
+    """Backward-compatible single picker used by older callers."""
+    key = "day" if "day" in label.lower() else ("month" if "month" in label.lower()
+          else ("year" if "year" in label.lower() else "gender"))
+    return str(value) if _select_combo(wd, key, value) else ""
 
 
 def fill_form(wd, first, last, address, password, sex, dob):
@@ -1838,42 +2800,89 @@ def fill_form(wd, first, last, address, password, sex, dob):
         }]},
         timeout=25,
     ).get("value") or {}
-    picked = wd.execute_async(COMBO_FILL_JS, [{
-        "day": str(dob["day"]),
+    wanted = {
+        "day": str(int(dob["day"])),
         "month": MONTHS[max(0, min(11, dob["month"] - 1))],
-        "year": str(dob["year"]),
-        "gender": "Female" if sex == "1" else "Male",
-    }]) or {}
-    for key, ok in picked.items():
-        if not ok:
-            log(f"[!] combo {key} did not pick, retrying one by one")
-            select_combo(wd, "Select day" if key == "day" else
-                         "Select month" if key == "month" else
-                         "Select year" if key == "year" else "Gender",
-                         str(dob["day"]) if key == "day" else
-                         MONTHS[max(0, min(11, dob["month"] - 1))] if key == "month" else
-                         str(dob["year"]) if key == "year" else
-                         ("Female" if sex == "1" else "Male"))
-    placeholders = ("?", "Day", "Month", "Year", "Select your gender")
-    wanted = [
-        ("Select day", str(dob["day"])),
-        ("Select month", MONTHS[max(0, min(11, dob["month"] - 1))]),
-        ("Select year", str(dob["year"])),
-        ("Gender", "Female" if sex == "1" else "Male"),
-    ]
-    combo_text = wd.execute(COMBO_READ_JS) or ""
-    for _ in range(3):
-        parts = [part.strip() for part in combo_text.split("/")]
-        if len(parts) == 4 and not any(part in placeholders or part.startswith("Select") for part in parts):
+        "year": str(int(dob["year"])),
+        "gender": "Female" if str(sex) == "1" else "Male",
+    }
+    keys = ("day", "month", "year", "gender")
+    iso = f"{int(dob['year']):04d}-{int(dob['month']):02d}-{int(dob['day']):02d}"
+    try:
+        mode = wd.execute_async(DOB_WAIT_JS, [2200, 1100], timeout=6.0) or "none"
+    except Exception:
+        mode = "none"
+
+    def read_parts():
+        return _combo_parts(wd.execute(COMBO_READ_JS) or "")
+
+    def ready_and_ok(parts):
+        return _combo_ready(parts) and all(
+            _combo_value_ok(keys[i], parts[i], wanted[keys[i]]) for i in range(4))
+
+    def native_value():
+        try:
+            return str(wd.execute(r"""
+const el = document.querySelector('input[autocomplete="bday"], input[name="birthday"], input[type="date"]');
+if (!el || !(el.offsetWidth || el.offsetHeight || el.getClientRects().length)) return '';
+return String(el.value || '');
+""") or "")
+        except Exception:
+            return ""
+
+    if mode == "date":
+        try:
+            wd.execute(NATIVE_DATE_JS, [iso])
+        except Exception:
+            pass
+        if native_value() == iso:
+            parts = read_parts()
+            if not (len(parts) == 4 and _combo_value_ok("gender", parts[3], wanted["gender"])):
+                _select_combo(wd, "gender", wanted["gender"])
+                parts = read_parts()
+            gender_ok = len(parts) == 4 and _combo_value_ok("gender", parts[3], wanted["gender"])
+            if gender_ok and native_value() == iso:
+                combo_text = f"{wanted['day']}/{wanted['month']}/{wanted['year']}/{wanted['gender']}"
+                log(f"[*] dob {combo_text}")
+                email_value = filled.get("email") or ""
+                if address not in email_value:
+                    raise RuntimeError("email field did not take")
+                return True
+        mode = "combos"
+
+    dob_started = time.time()
+    for round_no in range(2):
+        if time.time() - dob_started > 35.0:
             break
-        for index, (label, want) in enumerate(wanted):
-            if index >= len(parts) or parts[index] in placeholders or parts[index].startswith("Select"):
-                select_combo(wd, label, want)
-        combo_text = wd.execute(COMBO_READ_JS) or ""
-    log(f"[*] dob {combo_text}")
-    parts = [part.strip() for part in combo_text.split("/")]
-    if len(parts) != 4 or any(part in placeholders or part.startswith("Select") for part in parts):
+        parts = read_parts()
+        if ready_and_ok(parts):
+            break
+        for index, key in enumerate(keys):
+            if time.time() - dob_started > 35.0:
+                break
+            current = parts[index] if index < len(parts) else "?"
+            if _combo_value_ok(key, current, wanted[key]):
+                continue
+            _select_combo(wd, key, wanted[key])
+        deadline = time.time() + 0.9
+        while time.time() < deadline:
+            parts = read_parts()
+            if ready_and_ok(parts):
+                break
+            time.sleep(0.08)
+        if ready_and_ok(parts):
+            break
+    combo_text = wd.execute(COMBO_READ_JS) or ""
+    parts = _combo_parts(combo_text)
+    if not ready_and_ok(parts):
+        debug = ""
+        try:
+            debug = str(wd.execute(DOB_DEBUG_JS) or "")
+        except Exception as exc:
+            debug = f"debug error: {type(exc).__name__}: {str(exc)[:100]}"
+        log(f"[!] dob not set: {combo_text} | {debug[:800]}")
         raise RuntimeError(f"dob not set: {combo_text}")
+    log(f"[*] dob {combo_text}")
     email_value = filled.get("email") or ""
     if address not in email_value:
         raise RuntimeError("email field did not take")
@@ -2018,11 +3027,22 @@ def page_error(body):
     return ""
 
 
+def _android_stopped():
+    if ANDROID_EMBEDDED and _ANDROID is not None:
+        try:
+            return bool(_ANDROID.stopped())
+        except Exception:
+            return False
+    return False
+
+
 def register_account(mailbox, password, first, last, sex, dob, interactive=True, otp_timeout=240,
-                     confirm_mode="landed", engine="auto"):
+                     confirm_mode="landed", engine="auto", lane="fb0"):
     proc = handle = wd = None
     uid = ""
     temp_profile = ""
+    temp_cache = ""
+    lane = str(lane or "fb0")
     engine = choose_engine({"engine": engine})
     t0 = time.time()
 
@@ -2033,10 +3053,11 @@ def register_account(mailbox, password, first, last, sex, dob, interactive=True,
         log(f"[*] engine {engine}")
         proc, base, handle = start_driver(engine)
         phase("driver up")
-        wd = WD(base, engine)
-        temp_profile = os.path.join(CHROME_HOME, f"reg_{int(time.time())}_{random.randint(1000, 9999)}")
-        temp_cache = os.path.join(temp_profile, "cache")
-        os.makedirs(temp_cache, exist_ok=True)
+        wd = WD(base, engine, lane=lane)
+        if not ANDROID_EMBEDDED:
+            temp_profile = os.path.join(CHROME_HOME, f"reg_{int(time.time())}_{random.randint(1000, 9999)}")
+            temp_cache = os.path.join(temp_profile, "cache")
+            os.makedirs(temp_cache, exist_ok=True)
         form_ready = False
 
         def fresh_browser():
@@ -2046,14 +3067,16 @@ def register_account(mailbox, password, first, last, sex, dob, interactive=True,
                     wd.quit()
             except Exception:
                 pass
-            if proc is None or proc.poll() is not None:
+            if engine == "blood":
+                _, base, _ = start_driver("blood")
+            elif proc is None or proc.poll() is not None:
                 if handle is not None:
                     try:
                         handle.close()
                     except Exception:
                         pass
                 proc, base, handle = start_driver(engine)
-            wd = WD(base, engine)
+            wd = WD(base, engine, lane=lane)
             wd.new_session(profile=temp_profile, cache=temp_cache)
             return wd
 
@@ -2103,19 +3126,54 @@ def register_account(mailbox, password, first, last, sex, dob, interactive=True,
             raise RuntimeError("registration form never rendered")
         fill_form(wd, first, last, mailbox.email, password, sex, dob)
         phase("form filled")
+        poll_gap = 0.08 if engine == "blood" else 0.25
         log("[*] submitting form")
         try:
             wd.execute(r"""
-window.__gql = [];
+window.__gql = window.__gql || [];
+window.__net = window.__net || [];
+const grab = (url, status, text) => {
+  const body = String(text || '').slice(0, 9000);
+  const item = {url: String(url || '').slice(0, 300), status: status, body: body};
+  if (String(url || '').indexOf('/api/graphql') !== -1) window.__gql.push(item);
+  if (window.__net.length < 48) window.__net.push(item);
+  const pats = [
+    /"c_user"\s*:\s*"?(\d{5,20})/,
+    /"__user"\s*:\s*"?(\d{5,20})/,
+    /"actor_id"\s*:\s*"?(\d{5,20})/,
+    /"(?:user_id|userId|userID|profile_id|account_id|uid|fbid)"\s*:\s*"?(\d{5,20})/
+  ];
+  for (const pat of pats) {
+    const m = body.match(pat);
+    if (m) {
+      try { sessionStorage.setItem('__chand_uid', m[1]); } catch (e) {}
+      try { window.__chandUid = m[1]; } catch (e) {}
+      break;
+    }
+  }
+};
 const of = window.fetch;
 window.fetch = function() {
   const a = arguments;
   const url = typeof a[0] === 'string' ? a[0] : (a[0] && a[0].url);
-  if (String(url).indexOf('/api/graphql') === -1) return of.apply(this, a);
   return of.apply(this, a).then((r) => {
-    r.clone().text().then((t) => window.__gql.push({status: r.status, body: String(t).slice(0, 1500)}), () => {});
+    try {
+      r.clone().text().then((t) => grab(url, r.status, t), () => {});
+    } catch (e) {}
     return r;
   });
+};
+const xo = XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open = function(method, url) {
+  this.__chandUrl = url;
+  return xo.apply(this, arguments);
+};
+const xs = XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.send = function() {
+  this.addEventListener('load', function() {
+    try { grab(this.__chandUrl, this.status, this.responseText); } catch (e) {}
+  });
+  return xs.apply(this, arguments);
 };
 return 'gql hook';
 """)
@@ -2130,8 +3188,12 @@ return 'gql hook';
         # fast poll: keep watching, re-fire the button while time remains
         started_submit = time.time()
         next_fire = 2
+        poll_tick = 0
         while time.time() - started_submit < 8:
-            if wd.cookie_dict().get("c_user"):
+            poll_tick += 1
+            if _android_stopped():
+                raise RuntimeError("stopped")
+            if poll_tick % 4 == 0 and collect_cookies(wd).get("c_user"):
                 break
             url = wd.url().lower()
             if "/reg" not in url and "/r.php" not in url:
@@ -2139,9 +3201,11 @@ return 'gql hook';
             if page_error(read_body(wd)):
                 break
             if time.time() - started_submit > next_fire:
+                if on_confirm_page(wd):
+                    break
                 try:
                     gql = wd.execute("return JSON.stringify(window.__gql || []);")
-                    log(f"[gql] {gql}")
+                    log(f"[gql] {str(gql or '')[:400]}")
                 except Exception:
                     pass
                 log("[!] submit did not advance · firing again")
@@ -2151,22 +3215,24 @@ return 'gql hook';
                 except Exception:
                     pass
                 next_fire += 4
-            time.sleep(0.25)
+            time.sleep(poll_gap)
 
         phase("submitted")
 
         fast = (confirm_mode or "landed") == "landed"
         confirm_seen = False
-        deadline = time.time() + (40 if fast else 75)
+        confirm_at = 0.0
+        deadline = time.time() + (35 if fast else 75)
         tick = 0
         while time.time() < deadline:
             tick += 1
+            if _android_stopped():
+                raise RuntimeError("stopped")
             if tick % 40 == 0 and not wd.alive():
                 raise RuntimeError("browser session died after submit")
-            cookies = wd.cookie_dict()
-            if cookies.get("c_user"):
-                url = wd.url().lower()
-                if "/reg" not in url and "/r.php" not in url:
+            if tick % 4 == 0:
+                cookies = collect_cookies(wd)
+                if cookies.get("c_user"):
                     uid = cookies["c_user"]
                     phase(f"uid {uid} landed")
                     return uid, "created", cookies
@@ -2176,20 +3242,45 @@ return 'gql hook';
                 if page_error(body):
                     raise RuntimeError(f"signup rejected: {page_error(body)}")
                 if on_confirm_page(wd):
-                    confirm_seen = True
-                    if not fast:
+                    if not confirm_seen:
+                        confirm_seen = True
+                        confirm_at = time.time()
+                        log("[*] otp verification page reached")
+                    if fast:
+                        uid = _page_uid(wd)
+                        if uid:
+                            cookies = collect_cookies(wd)
+                            cookies["c_user"] = uid
+                            log(f"[+] uid {uid} landed")
+                            return uid, "created", cookies
+                        if confirm_at and time.time() - confirm_at >= 1.5:
+                            cookies = collect_cookies(wd)
+                            uid = str(cookies.get("c_user") or "").strip()
+                            if uid:
+                                cookies["c_user"] = uid
+                                log(f"[+] uid {uid} landed")
+                                return uid, "created", cookies
+                            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s) [{', '.join(cookies.keys())}]")
+                            return "", "otp", cookies
+                    else:
                         break
-            time.sleep(0.25)
+            time.sleep(poll_gap)
 
-        cookies = wd.cookie_dict()
+        cookies = collect_cookies(wd)
         url = wd.url().lower()
-        if cookies.get("c_user") and "/reg" not in url and "/r.php" not in url:
+        if cookies.get("c_user"):
             uid = cookies["c_user"]
             log(f"[+] uid {uid} landed")
             return uid, "created", cookies
 
-        if fast and confirm_seen:
-            raise RuntimeError("no session after landing on confirmation page")
+        if fast and (confirm_seen or on_confirm_page(wd)):
+            uid = _page_uid(wd)
+            if uid:
+                cookies["c_user"] = uid
+                log(f"[+] uid {uid} landed")
+                return uid, "created", cookies
+            log(f"[*] otp page reached · saving pass and {len(cookies)} cookie(s) [{', '.join(cookies.keys())}]")
+            return "", "otp", cookies
         if not confirm_seen and not on_confirm_page(wd):
             raise RuntimeError(f"signup did not advance (url={url[:80]})")
 
@@ -2205,31 +3296,42 @@ return 'gql hook';
             code = manual_code(mailbox.email)
         if code:
             fill_code(wd, code)
-            for _ in range(35):
-                cookies = wd.cookie_dict()
+            confirm_rounds = 120 if engine == "blood" else 35
+            confirm_gap = 0.5 if engine == "blood" else 2
+            for _ in range(confirm_rounds):
+                cookies = collect_cookies(wd)
                 if cookies.get("c_user") and not on_confirm_page(wd):
                     uid = cookies["c_user"]
                     log(f"[+] uid {uid} confirmed")
                     return uid, "confirmed", cookies
-                time.sleep(2)
-            cookies = wd.cookie_dict()
+                time.sleep(confirm_gap)
+            cookies = collect_cookies(wd)
             body = wd.body()
             if "incorrect" in body.lower() or "wrong" in body.lower():
                 log("[!] code rejected")
+            if not cookies.get("c_user"):
+                page_uid = _page_uid(wd)
+                if page_uid:
+                    cookies["c_user"] = page_uid
             if cookies.get("c_user"):
                 uid = cookies["c_user"]
                 log(f"[!] still on confirmation page, saving uid {uid} as unconfirmed")
                 return uid, "unconfirmed", cookies
             raise RuntimeError("confirmation did not complete")
-        cookies = wd.cookie_dict()
+        cookies = collect_cookies(wd)
+        if not cookies.get("c_user"):
+            page_uid = _page_uid(wd)
+            if page_uid:
+                cookies["c_user"] = page_uid
         if cookies.get("c_user"):
             uid = cookies["c_user"]
             log(f"[!] no code, saving uid {uid} as unconfirmed")
             return uid, "unconfirmed", cookies
-        raise RuntimeError("no confirmation code available")
+        log(f"[!] no code, saving pass and {len(cookies)} cookie(s) as unconfirmed [{', '.join(cookies.keys())}]")
+        return "", "unconfirmed", cookies
     except Exception as exc:
         log(f"[!] registration error: {type(exc).__name__}: {exc}")
-        if wd:
+        if wd and not ANDROID_EMBEDDED:
             wd.screenshot(os.path.join(FOLDER_PATH, f"fail_{int(time.time())}.png"))
         return uid, "failed", {}
     finally:
@@ -2247,6 +3349,11 @@ return 'gql hook';
 
 # ------------------------------------------------------------------ records
 def show_account(record):
+    if ANDROID_EMBEDDED and _ANDROID is not None:
+        try:
+            _ANDROID.record(record)
+        except Exception:
+            pass
     status = str(record.get("status") or "")
     print()
     print(f"  {paint(f'{status:<12}', status_style(status))} {paint(str(record.get('email') or '?'), Palette.BONE)}")
@@ -2273,7 +3380,7 @@ def save_account(mailbox, password, first, last, uid, status, cookies, cfg=None)
     header = "; ".join(f"{name}={value}" for name, value in items)
     if isinstance(status, bool):
         status = "confirmed" if status else ("unconfirmed" if uid else "failed")
-    if status not in ("confirmed", "created", "unconfirmed", "failed"):
+    if status not in ("confirmed", "created", "unconfirmed", "otp", "failed"):
         status = "unconfirmed" if uid else "failed"
     record = {
         "status": status,
@@ -2283,7 +3390,8 @@ def save_account(mailbox, password, first, last, uid, status, cookies, cfg=None)
         "uid": str(uid or ""),
         "cookie": header,
     }
-    if uid:
+    saveable = account_saved(uid, status)
+    if saveable:
         if cfg.get("twofa_enroll"):
             secret = generate_secret()
             record["2fa key"] = secret
@@ -2296,9 +3404,17 @@ def save_account(mailbox, password, first, last, uid, status, cookies, cfg=None)
             except Exception as exc:
                 record["xlsx"] = f"failed: {type(exc).__name__}: {exc}"
                 log(f"[!] xlsx append failed: {type(exc).__name__}: {exc}")
-        record["url"] = f"https://www.facebook.com/profile.php?id={uid}"
+        if uid:
+            record["url"] = f"https://www.facebook.com/profile.php?id={uid}"
     show_account(record)
     return status
+
+
+SAVED_STATUSES = ("confirmed", "created", "otp", "unconfirmed")
+
+
+def account_saved(uid, status):
+    return bool(str(uid or "").strip()) or str(status or "").strip().lower() in SAVED_STATUSES
 
 # ------------------------------------------------------------------ main
 def make_mailbox(kind, imap_user, imap_pass, imap_host):
@@ -2384,6 +3500,7 @@ def status_style(status):
     return {
         "confirmed": Palette.MOSS,
         "created": Palette.MOSS,
+        "otp": Palette.MOSS,
         "unconfirmed": Palette.SAND,
         "failed": Palette.CLAY,
     }.get(status, Palette.BONE)
@@ -2409,8 +3526,8 @@ def view_accounts():
             if uid.isdigit():
                 print(field("url", f"https://www.facebook.com/profile.php?id={uid}"))
         print(field("fb pass", rec.get("pass", "-")))
-        print(field("2fa key", rec.get("2fa key", "-")))
-        print(field("cookie", rec.get("cookie", "-")))
+        print(field("2fa", rec.get("2fa") or rec.get("2fa key") or "-"))
+        print(field("cookies", rec.get("cookies") or rec.get("cookie") or "-"))
     if len(rows) > 15:
         print(f"\n  {paint(f'... showing last 15 of {len(rows)}', Palette.DIM, Palette.MUTED)}")
 
@@ -2446,7 +3563,7 @@ def quick_create(cfg, target, shared_password=""):
                 engine=cfg.get("engine", "auto"),
             )
             status = save_account(mailbox, password, first, last, uid, status, cookies, cfg)
-            if uid:
+            if account_saved(uid, status):
                 made += 1
                 if status == "confirmed":
                     confirmed_total += 1
@@ -2804,7 +3921,7 @@ def settings(cfg):
             label = "landed (fast)" if cfg["confirm_mode"] == "landed" else "email otp"
             print(f"  confirm mode -> {paint(label, Palette.BONE)}")
         elif pick in ("e", "E"):
-            order = ["auto", "chrome", "firefox"]
+            order = ["blood", "auto", "chrome", "firefox"]
             current = str(cfg.get("engine") or "auto").lower()
             cfg["engine"] = order[(order.index(current) + 1) % len(order)] if current in order else "auto"
             print(f"  engine -> {paint(cfg['engine'] + f' (using {choose_engine(cfg)})', Palette.BONE)}")
@@ -2821,7 +3938,11 @@ def settings(cfg):
 
 
 def driver_status(cfg=None):
-    if choose_engine(cfg) == "firefox":
+    engine = choose_engine(cfg)
+    if engine == "blood":
+        ok = blood_ready()
+        return ok, ok
+    if engine == "firefox":
         return os.access(FIREFOX_BIN, os.X_OK), os.access(GECKODRIVER_PATH, os.X_OK)
     return os.access(CHROME_BIN, os.X_OK), os.access(CHROMEDRIVER_PATH, os.X_OK)
 
@@ -2842,7 +3963,13 @@ def menu():
         print(field("confirm", "landed (fast)" if cfg.get("confirm_mode", "landed") == "landed" else "email otp"))
         print(field("browser", "visible" if cfg.get("show") else f"headless {cfg.get('headless') or 'auto'}"))
         engine_state = paint("ok", Palette.MOSS) if (chrome_ok and driver_ok) else paint("missing", Palette.CLAY)
-        if engine == "firefox":
+        if engine == "blood":
+            try:
+                import chand_blood
+                engine_note = chand_blood.describe()
+            except Exception:
+                engine_note = "blood-browser?"
+        elif engine == "firefox":
             engine_note = (f"firefox {FIREFOX_MAJOR} · " if FIREFOX_MAJOR else "") + (FIREFOX_BIN or "firefox?")
         else:
             engine_note = (f"chrome {CHROME_MAJOR} · " if CHROME_MAJOR else "") + (CHROME_BIN or "chrome?")
@@ -2850,7 +3977,7 @@ def menu():
                 engine_state = paint("warn", Palette.SAND)
                 engine_note = f"chrome {CHROME_MAJOR} vs driver {DRIVER_MAJOR} - versions must match"
         print(field("engine", f"{engine_state} · {engine} · {engine_note}"))
-        print(field("headless", (firefox_headless_flag() or "off") if engine == "firefox" else (headless_flag() or "off")))
+        print(field("headless", "server" if engine == "blood" else (firefox_headless_flag() or "off") if engine == "firefox" else (headless_flag() or "off")))
         print(field("output", FOLDER_PATH))
         print(rule())
         print(f"  {paint('1', Palette.CLAY)}  quick create       {paint('temp inbox · enter how many', Palette.MUTED)}")
@@ -2916,8 +4043,8 @@ def cli_main(argv=None):
     parser.add_argument("--proxy-file", default="",
                         help="file of scheme://host:port proxies, rotated per attempt")
     parser.add_argument("--reg-url", default="", help="registration URL override (e.g. mbasic entry)")
-    parser.add_argument("--engine", choices=["auto", "chrome", "firefox"], default="",
-                        help="browser engine (auto = firefox on 32-bit when available)")
+    parser.add_argument("--engine", choices=["auto", "blood", "chrome", "firefox"], default="",
+                        help="browser engine (blood = Blood Browser, auto prefers blood)")
     parser.add_argument("--xlsx", dest="xlsx", action="store_true", default=None, help="append accounts to xlsx")
     parser.add_argument("--no-xlsx", dest="xlsx", action="store_false", help="skip xlsx append")
     parser.add_argument("--xlsx-path", default="", help="workbook path")
@@ -2955,7 +4082,12 @@ def cli_main(argv=None):
     log(f"[*] output folder: {FOLDER_PATH}")
     engine = choose_engine(cfg)
     log(f"[*] engine: {engine}")
-    if engine == "firefox":
+    if engine == "blood":
+        import chand_blood
+        log(f"[*] blood: {chand_blood.backend_kind()} · {chand_blood.version()}")
+        check = (("blood", chand_blood.backend_kind() if chand_blood.ready() else ""),)
+        hint = "install blood-browser or set BLOOD_BROWSER_BIN / BLOOD_BROWSER_CMD"
+    elif engine == "firefox":
         log(f"[*] firefox: {FIREFOX_BIN}")
         log(f"[*] geckodriver: {GECKODRIVER_PATH}")
         check = (("firefox", FIREFOX_BIN), ("geckodriver", GECKODRIVER_PATH))
@@ -3007,7 +4139,7 @@ def cli_main(argv=None):
                     engine=cfg.get("engine", "auto"),
                 )
                 status = save_account(mailbox, password, first, last, uid, status, cookies, cfg)
-                if uid:
+                if account_saved(uid, status):
                     made += 1
                     break
                 log("[-] failed, record logged")

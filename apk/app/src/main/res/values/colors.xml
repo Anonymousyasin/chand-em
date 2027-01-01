@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ink">#09090B</color>
+    <color name="surface">#111114</color>
+    <color name="panel">#151519</color>
+    <color name="panel_alt">#1C1C22</color>
+    <color name="bone">#F3F3F6</color>
+    <color name="muted">#8C8C98</color>
+    <color name="ember">#F0A36B</color>
+    <color name="ember_dim">#2A1D14</color>
+    <color name="line">#25252D</color>
+    <color name="clay">#E57979</color>
+    <color name="moss">#7CC68D</color>
+</resources>
